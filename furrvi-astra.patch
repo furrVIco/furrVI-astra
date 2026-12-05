@@ -1,0 +1,108 @@
+diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
+index 1a9d2d6..a7309ae 100644
+--- a/crates/larp-gpu/src/pipeline/blobs.rs
++++ b/crates/larp-gpu/src/pipeline/blobs.rs
+@@ -679,6 +679,14 @@ pub(crate) fn save_soon() {
+     send(Job::Created);
+ }
+ 
++/// Waits up to `max` for the writer's queue to be written (precompile runs).
++pub(crate) fn drain(max: Duration) {
++    let began = Instant::now();
++    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < max {
++        std::thread::sleep(Duration::from_millis(50));
++    }
++}
++
+ /// At the end (`end_title`): waits up to 2 s for the
+ /// writer's queue to be written, then says the counts.
+ pub(crate) fn end() {
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 72e240f..b036a32 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -994,6 +994,7 @@ fn progress() {
+         let mut batch_from = FINISHED.load(Ordering::Relaxed);
+         let mut empty_since: Option<Instant> = None;
+         let mut shown: Option<(u64, u64)> = None;
++        let mut last_said = Instant::now();
+         loop {
+             std::thread::sleep(Duration::from_millis(250));
+             let waiting = WAITING.load(Ordering::Relaxed);
+@@ -1005,6 +1006,9 @@ fn progress() {
+                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                     HOLD.store(false, Ordering::Relaxed);
+                     tracing::info!(made, "pipelines: every queued one is made, the title gets its input");
++                    if precompile_only() {
++                        precompile_exit(made);
++                    }
+                 }
+                 if !HOLD.load(Ordering::Relaxed) {
+                     batch_from = FINISHED.load(Ordering::Relaxed);
+@@ -1016,6 +1020,10 @@ fn progress() {
+             } else {
+                 empty_since = None;
+             }
++            if hold && precompile_only() && last_said.elapsed() >= Duration::from_secs(2) {
++                last_said = Instant::now();
++                tracing::info!(made, of, "pipelines: precompile progress");
++            }
+             if (hold || of >= SHOWN_FROM) && shown != Some((made, of)) {
+                 shown = Some((made, of));
+                 crate::overlay::show_at_top(progress_panel(made, of));
+@@ -1028,6 +1036,38 @@ fn progress() {
+     }
+ }
+ 
++/// FurrVI launcher switch: `LARP_PRECOMPILE=1` runs the start's pipeline
++/// warm-up only. Once every listed pipeline is made (the hold ends), the
++/// blob writer's queue is written, the list saved, and the process exits.
++fn precompile_only() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_PRECOMPILE").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")))
++}
++
++/// Ends a [`precompile_only`] run: waits (up to 10 min) for the writer to
++/// put every blob on disk, appends the created list, and exits with 0, or
++/// with 3 when there was no list of earlier creations to warm.
++fn precompile_exit(made: u64) -> ! {
++    let began = Instant::now();
++    super::blobs::drain(Duration::from_secs(600));
++    super::blobs::save_created();
++    super::blobs::end();
++    let listed = super::created::list().len();
++    tracing::info!(
++        made,
++        listed,
++        drain_ms = began.elapsed().as_millis() as u64,
++        "pipelines: precompile done, exiting"
++    );
++    // At once, without the title's teardown (its threads and DLLs are mid-frame): what matters is on disk.
++    // SAFETY: plain calls on our own process.
++    unsafe {
++        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
++        let _ = TerminateProcess(GetCurrentProcess(), if listed == 0 { 3 } else { 0 });
++    }
++    std::process::exit(if listed == 0 { 3 } else { 0 });
++}
++
+ /// The progress panel: the count, and a bar under it.
+ fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
+     use crate::overlay::{Band, Panel, Row, Span, Tone};
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 340af7c..e1964c4 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -219,6 +219,12 @@ fn made() -> Option<&'static Ready> {
+ 
+ fn make_ready() -> Option<Ready> {
+     let _zone = larp_tracy::zone!("ray tracing: set-up");
++    // FurrVI test switch: LARP_RT=0 takes the path of a card without tier 1.1 (no host
++    // structures; the title's prebuild goes to its own DLL), for runs compared with RT off.
++    if std::env::var("LARP_RT").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
++        tracing::info!("host ray tracing: off (LARP_RT=0)");
++        return None;
++    }
+     let host = host()?;
+     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+     // SAFETY: a plain query into a struct of its size.
