@@ -9,6 +9,8 @@ The launcher's **ASTRA** card downloads the latest release from this repository 
   - `bin\larp.exe`
   - `bin\D3D12\D3D12Core.dll`: DirectX 12 Agility SDK 1.620.2. larp gets no D3D12 device without it.
   - `bin\streamline\`: NVIDIA Streamline / DLSS and DLSS frame generation runtime.
+  - `bin\fsr\`: AMD FidelityFX runtime (FidelityFX SDK v2.4.0 signed DLLs): FSR upscaling and FSR frame
+    generation, which larp uses on cards without DLSS frame generation (RTX 30 and older). From v1.0.2.
   - `shader-replace\`: the replacement shaders larp's build compiles.
 - `furrVI-astra-<version>-source.zip`: the complete source `larp.exe` was built from (GPL-3.0), with `furrvi-astra.patch`.
 
@@ -36,5 +38,5 @@ ASTRA's folder.
 
 ## Licence
 
-larp is GPL-3.0 (`LICENSE`). The Agility SDK and NVIDIA files are redistributed under their own licences, which
+larp is GPL-3.0 (`LICENSE`). The Agility SDK, NVIDIA and AMD files are redistributed under their own licences, which
 are included in the release zip.
