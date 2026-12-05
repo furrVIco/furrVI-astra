@@ -16,12 +16,16 @@ No game files are included: larp runs your own copy of the game.
 
 ## FurrVI's changes to larp
 
-`furrvi-astra.patch` (against upstream larp) adds two switches:
+`furrvi-astra.patch` (against upstream larp) adds:
 
 - `LARP_RT=0` turns host ray tracing off (the launcher's ASTRA Options → Ray tracing). RT is on by default.
 - `LARP_PRECOMPILE=1` makes every pipeline earlier runs listed, writes them to the cache, then exits.
   This is the launcher's Tools → Pre-compile for ASTRA, and it does what larp does at a start before the menu
   takes input.
+- The FurrVI mod menu (v1.0.1): a menu-patched game (`game_scarlett_master.viper`) is identified as the build it
+  was patched from (`LARP_BUILD_OF=<original exe>`, or the `.exe` beside the `.viper`; at most a few pages may
+  differ), and `VICTORY_LOAD_DLLS=<dll>;…` loads host DLLs and calls their `victory_on_title_mapped` export
+  before title code runs (ScriptHook VI's hosted start).
 
 ## Settings the launcher sets
 
