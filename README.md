@@ -18,7 +18,8 @@ No game files are included: larp runs your own copy of the game.
 
 ## FurrVI's changes to larp
 
-`furrvi-astra.patch` (against upstream larp) adds:
+From v1.1.0 ASTRA is built on upstream larp **v1.1.6** (its F10 Controls editor, F7 first person, and every fix and
+speed-up up to it, #185 and #306 included). `furrvi-astra.patch` (against that upstream commit) adds:
 
 - `LARP_RT=0` turns host ray tracing off (the launcher's ASTRA Options → Ray tracing). RT is on by default.
 - `LARP_PRECOMPILE=1` makes every pipeline earlier runs listed, writes them to the cache, then exits.
@@ -33,6 +34,7 @@ No game files are included: larp runs your own copy of the game.
   `LARP_OPT_RELEASE_HELD=0`, `LARP_FAST_HEAP_TABLES=0`.
 - Upstream larp's PR #306 (merged) and PR #394 (open upstream) (v1.0.4): more CPU hot-path cuts in larp's frame
   preparation (copy clustering, no per-draw allocations or markers unless `LARP_D3D12_DRED=markers`).
+- Upstream's PR #142 reverted (v1.1.0): with it, sun shadows come out in blocks under ASTRA's settings.
 
 ## Settings the launcher sets
 
