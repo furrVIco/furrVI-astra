@@ -44,6 +44,9 @@ NVIDIA 616 shader fix #452, mouse binds, and every fix and speed-up up to it, #1
   `LARP_BLOB_END_WAIT_S`, 300 s) instead of giving its writer 2 s, so a run closed while it compiled no longer
   loses that work. A pre-compile (`LARP_PRECOMPILE=1`) keeps its window off the screen, out of the taskbar and
   unfocused, so the launcher can run it in the background.
+- Open upstream PRs (v1.1.3): #464 (targeted ray-tracing barriers, no GPU wait in the 5 s sweep), #553 (a tint
+  lookup no longer spins forever on a missing key) and #595 (empty texture heaps stay mapped while the card has room,
+  as a late read of a freed texture removed the GPU device).
 
 ## Settings the launcher sets
 
