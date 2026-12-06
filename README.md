@@ -40,6 +40,10 @@ NVIDIA 616 shader fix #452, mouse binds, and every fix and speed-up up to it, #1
   off while DLSS/FSR upscales, so the picture isn't smoothed twice; `LARP_KEEP_GAME_TAA=1` keeps it).
 - v1.1.0 reverted upstream's PR #142 for blocky sun shadows; that left three of the game's lighting shaders
   refused on NVIDIA, so the sun looked overcast. v1.1.1 keeps #142, and the sun is back without blocks.
+- Pipelines kept (v1.1.2): when the game closes, larp writes every compiled pipeline still queued (up to
+  `LARP_BLOB_END_WAIT_S`, 300 s) instead of giving its writer 2 s, so a run closed while it compiled no longer
+  loses that work. A pre-compile (`LARP_PRECOMPILE=1`) keeps its window off the screen, out of the taskbar and
+  unfocused, so the launcher can run it in the background.
 
 ## Settings the launcher sets
 
