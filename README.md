@@ -31,6 +31,8 @@ No game files are included: larp runs your own copy of the game.
 - Upstream larp's PR #185 (v1.0.3): less CPU work a frame around uploads, descriptors and command lists.
   Each part can be turned off for a test: `LARP_OPT_COPY_BATCH=0`, `LARP_OPT_VIEW_MIRROR=0`, `LARP_OPT_LIST_REUSE=0`,
   `LARP_OPT_RELEASE_HELD=0`, `LARP_FAST_HEAP_TABLES=0`.
+- Upstream larp's PR #306 (merged) and PR #394 (open upstream) (v1.0.4): more CPU hot-path cuts in larp's frame
+  preparation (copy clustering, no per-draw allocations or markers unless `LARP_D3D12_DRED=markers`).
 
 ## Settings the launcher sets
 
