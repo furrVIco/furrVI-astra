@@ -18,8 +18,9 @@ No game files are included: larp runs your own copy of the game.
 
 ## FurrVI's changes to larp
 
-From v1.1.0 ASTRA is built on upstream larp **v1.1.6** (its F10 Controls editor, F7 first person, and every fix and
-speed-up up to it, #185 and #306 included). `furrvi-astra.patch` (against that upstream commit) adds:
+From v1.1.1 ASTRA is built on upstream larp's **main after v1.1.6** (its F10 Controls editor, F7 first person, the
+NVIDIA 616 shader fix #452, mouse binds, and every fix and speed-up up to it, #142, #185 and #306 included).
+`furrvi-astra.patch` (against that upstream commit) adds:
 
 - `LARP_RT=0` turns host ray tracing off (the launcher's ASTRA Options → Ray tracing). RT is on by default.
 - `LARP_PRECOMPILE=1` makes every pipeline earlier runs listed, writes them to the cache, then exits.
@@ -34,7 +35,11 @@ speed-up up to it, #185 and #306 included). `furrvi-astra.patch` (against that u
   `LARP_OPT_RELEASE_HELD=0`, `LARP_FAST_HEAP_TABLES=0`.
 - Upstream larp's PR #306 (merged) and PR #394 (open upstream) (v1.0.4): more CPU hot-path cuts in larp's frame
   preparation (copy clustering, no per-draw allocations or markers unless `LARP_D3D12_DRED=markers`).
-- Upstream's PR #142 reverted (v1.1.0): with it, sun shadows come out in blocks under ASTRA's settings.
+- Open upstream PRs (v1.1.1): #497 (no multi-second freezes when a descriptor writer is preempted), #526 (memory
+  reclaim, DirectStorage head-of-line fix, audio scratch reuse, less lock contention) and #518 (the game's own TAA
+  off while DLSS/FSR upscales, so the picture isn't smoothed twice; `LARP_KEEP_GAME_TAA=1` keeps it).
+- v1.1.0 reverted upstream's PR #142 for blocky sun shadows; that left three of the game's lighting shaders
+  refused on NVIDIA, so the sun looked overcast. v1.1.1 keeps #142, and the sun is back without blocks.
 
 ## Settings the launcher sets
 
