@@ -28,6 +28,9 @@ No game files are included: larp runs your own copy of the game.
   was patched from (`LARP_BUILD_OF=<original exe>`, or the `.exe` beside the `.viper`; at most a few pages may
   differ), and `VICTORY_LOAD_DLLS=<dll>;…` loads host DLLs and calls their `victory_on_title_mapped` export
   before title code runs (ScriptHook VI's hosted start).
+- Upstream larp's PR #185 (v1.0.3): less CPU work a frame around uploads, descriptors and command lists.
+  Each part can be turned off for a test: `LARP_OPT_COPY_BATCH=0`, `LARP_OPT_VIEW_MIRROR=0`, `LARP_OPT_LIST_REUSE=0`,
+  `LARP_OPT_RELEASE_HELD=0`, `LARP_FAST_HEAP_TABLES=0`.
 
 ## Settings the launcher sets
 
