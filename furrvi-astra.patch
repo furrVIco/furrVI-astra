@@ -1,5 +1,134 @@
+diff --git a/Play-Larp.ps1 b/Play-Larp.ps1
+new file mode 100644
+index 00000000..7fab66c6
+--- /dev/null
++++ b/Play-Larp.ps1
+@@ -0,0 +1,64 @@
++# Runs the locally built larp against the retail package, with settings matched
++# to the FurrVI MAX baseline: 1920x1080 output, DLSS Quality (~720p render),
++# 2x DLSS frame generation, 60 fps title cap. Isolated cache/data in GTA\larp-run.
++# Usage (visible pwsh window):  pwsh -File Play-Larp.ps1 [-Console series-s|series-x] [-Resolution WxH] [-NoFrameGen] [-NoMenu]
++# larp-dev: defaults match the launcher's ASTRA (Series X, 2560x1440, sharpening 0.4, Reflex boost) and load
++# FurrVI's mod menu the way the launcher does (the .viper, LARP_BUILD_OF, shvi_core.dll); -NoMenu runs the plain game.
++param(
++    [ValidateSet('series-s', 'series-x')] [string] $Console = 'series-x',
++    [string] $Resolution = '2560x1440',
++    [switch] $NoFrameGen,
++    [switch] $NoRayTracing,
++    [switch] $NoMenu
++)
++$ErrorActionPreference = 'Stop'
++$gta = Split-Path $PSScriptRoot -Parent
++$game = Join-Path $gta 'xcl-dev\retail-runs\package-1.0.2.1\game_scarlett_master.exe'
++$exe = Join-Path $PSScriptRoot 'target\release\larp.exe'
++$run = Join-Path $gta 'larp-run'   # larp refuses caches inside its source tree
++$data = Join-Path $run 'data'
++$saves = Join-Path $data '7952987A'
++$seed = Join-Path $gta 'FurrVI-dev\darner-bench-20261204\data\7952987A'
++
++foreach ($p in $game, $exe) { if (-not (Test-Path -LiteralPath $p)) { throw "missing: $p" } }
++New-Item -ItemType Directory -Force -Path (Join-Path $run 'cache'), $data | Out-Null
++# Copy the benchmark save once (a copy; the original is never touched).
++if (-not (Test-Path -LiteralPath $saves) -and (Test-Path -LiteralPath $seed)) {
++    Copy-Item -LiteralPath $seed -Destination $data -Recurse
++}
++
++$env:LARP_GAME_DIR = Split-Path $game -Parent
++$env:LARP_CACHE_DIR = Join-Path $run 'cache'
++$env:LARP_DATA_DIR = $data
++$env:LARP_SHADER_REPLACE = Join-Path $PSScriptRoot 'target\shader-replace'
++$env:LARP_DLSS_PATH = Join-Path $gta 'FurrVI\release\out\furrVI-high\bin\streamline'
++$env:LARP_FSR_PATH = Join-Path $gta 'downloads\dlss-unlocked\extracted\OptiScaler'
++$env:LARP_CONTROLS = 'mnk'
++$env:LARP_RESOLUTION = $Resolution
++$env:LARP_UPSCALER = 'dlss'
++$env:LARP_UPSCALER_SCALE = '0.667'   # DLSS Quality
++$env:LARP_SHARPENING = '0.4'
++$env:LARP_FRAME_RATE = '60'
++$env:LARP_FRAME_GENERATION = if ($NoFrameGen) { 'off' } else { '2x' }
++$env:LARP_FRAME_GENERATOR = 'dlss'
++$env:LARP_REFLEX = 'boost'
++$image = $game
++if (-not $NoMenu) {
++    # as the launcher: VIper's patched image of the game, the known build it was made from, and the menu's loader
++    $image = [IO.Path]::ChangeExtension($game, '.viper')
++    $core = Join-Path (Split-Path $game -Parent) 'shvi\shvi_core.dll'
++    foreach ($p in $image, $core) { if (-not (Test-Path -LiteralPath $p)) { throw "missing for the menu: $p (or use -NoMenu)" } }
++    $env:LARP_BUILD_OF = $game
++    $env:VICTORY_LOAD_DLLS = $core
++    $env:VICTORY_SHVI_CORE = $core
++}
++$env:LARP_NO_MODS = '1'
++$env:LARP_STALL_S = '1'   # name what our threads wait on when no frame starts for 1 s (default 20)
++$env:LARP_RT = if ($NoRayTracing) { '0' } else { '1' }   # RT on by default; -NoRayTracing for an RT-off run
++
++$logs = Join-Path $run 'logs'
++New-Item -ItemType Directory -Force -Path $logs | Out-Null
++$log = Join-Path $logs ('larp-{0}-rt{1}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $env:LARP_RT)
++Write-Host "larp $Console $Resolution, RT $($env:LARP_RT), menu $(-not $NoMenu) -> console copied to $log"
++& $exe run $image --execute --console $Console 2>&1 | Tee-Object -FilePath $log
++Write-Host "exit code $LASTEXITCODE"
+diff --git a/apps/larp/src/hooks.rs b/apps/larp/src/hooks.rs
+index 213b140d..c6db47d8 100644
+--- a/apps/larp/src/hooks.rs
++++ b/apps/larp/src/hooks.rs
+@@ -289,6 +289,54 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
+     }
+ }
+ 
++/// Lets the retail build's per-object tint lookup (`+0x50EB750`) give up
++/// when the object is not in the table. The title probes the table's
++/// 16-slot groups until it finds the key and never stops at an empty slot,
++/// so a missing key spins its render worker forever and no frame begins
++/// again. That happens when an object is still in a view's draw list after
++/// its entry was removed, as when the house repairs task completes. The
++/// probe's step to the next group (`+0x50EB9D1`) jumps to int3 padding
++/// (`+0x55E824D`), which returns through the function's own exit
++/// (`+0x50EB910`) if the group has an empty slot and steps on otherwise.
++/// The object then draws without its tint. Call before the title runs.
++pub fn tint_lookup_exit(blake3_hex: &str, base: usize) {
++    const STEP: usize = 0x050E_B9D1;
++    const CAVE: usize = 0x055E_824D;
++    const EXIT: usize = 0x050E_B910;
++    const LOOP: usize = 0x050E_B80F;
++    if blake3_hex != RETAIL_BUILD {
++        return;
++    }
++    let rel = |from_end: usize, to: usize| ((to as i64 - from_end as i64) as i32).to_le_bytes();
++    let mut cave = vec![
++        0x4C, 0x8D, 0x1C, 0xC0, // lea r11, [rax + rax*8]
++        0x49, 0xC1, 0xE3, 0x04, // shl r11, 4
++        0xC4, 0xA1, 0x7A, 0x6F, 0x0C, 0x1A, // vmovdqu xmm1, [rdx + r11]
++        0xC5, 0x79, 0xD7, 0xD9, // vpmovmskb r11d, xmm1: one bit per empty (0x80) slot
++        0x45, 0x85, 0xDB, // test r11d, r11d
++        0x0F, 0x85, // jne EXIT
++    ];
++    cave.extend(rel(CAVE + cave.len() + 4, EXIT));
++    cave.extend([0xFF, 0xC0, 0xE9]); // inc eax; jmp LOOP
++    cave.extend(rel(CAVE + cave.len() + 4, LOOP));
++    let padding = vec![0xCC; cave.len()];
++    let mut step = vec![0xE9];
++    step.extend(rel(STEP + 5, CAVE));
++    step.extend([0x90, 0x90]);
++    let stock_step = [0xFF, 0xC0, 0xE9, 0x37, 0xFE, 0xFF, 0xFF]; // inc eax; jmp LOOP
++    // SAFETY: verified retail build hash, and no title code runs yet; both
++    // writes check the exact stock bytes first, and the padding is written
++    // before the jump into it.
++    let placed = unsafe {
++        larp_loader::patch(base + CAVE, &padding, &cave)
++            .and_then(|()| larp_loader::patch(base + STEP, &stock_step, &step))
++    };
++    match placed {
++        Ok(()) => tracing::info!("hook: tint lookup returns on a missing key"),
++        Err(e) => tracing::warn!("hook: tint lookup not patched: {e}"),
++    }
++}
++
+ #[cfg(test)]
+ mod ui_pool_tests {
+     use super::{SETTINGS_CAVE, settings_cave_bytes, ui_pool_bytes_for, ui_pool_bytes_for_layout};
 diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
-index e5214be..335a963 100644
+index c0bdfe9b..e21e6af5 100644
 --- a/apps/larp/src/run.rs
 +++ b/apps/larp/src/run.rs
 @@ -23,7 +23,9 @@ pub fn run(
@@ -13,7 +142,15 @@ index e5214be..335a963 100644
      let build = larp_game::identify(&hash);
      match build {
          Some(build) => println!("build          {} ({hash})", build.label),
-@@ -210,6 +212,9 @@ pub fn run(
+@@ -226,6 +228,7 @@ pub fn run(
+     crate::subrender::recording_threads(&hash, image.base());
+     bvh_builder(&image, &hash)?;
+     crate::hooks::constant_uploads(&hash, image.base());
++    crate::hooks::tint_lookup_exit(&hash, image.base());
+     crate::hooks::audio_mix_unlock(&hash, image.base());
+     crate::hooks::capacities(&hash, image.base());
+     crate::hooks::range_allocator(&hash, image.base());
+@@ -279,6 +282,9 @@ pub fn run(
      larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
          late.load(file, show).map_err(|e| format!("{e:#}"))
      }));
@@ -23,9 +160,9 @@ index e5214be..335a963 100644
      // SAFETY: imports are bound; from here on we run title code.
      let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
      let code = main
-@@ -457,3 +462,93 @@ impl LoaderLock {
-         result
-     }
+@@ -893,6 +899,97 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
+     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
+     (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
  }
 +
 +/// FurrVI: the known build a patched image was made from. `LARP_BUILD_OF=<exe>` names the original;
@@ -117,14 +254,750 @@ index e5214be..335a963 100644
 +    }
 +}
 +
++
+ /// `LARP_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
+ /// the process when its heartbeat has not changed for 30 one-second ticks,
+ /// by writing to address 0 (`+0x23cf683`, which reads as a crash); larp
+diff --git a/apps/larp/src/subrender.rs b/apps/larp/src/subrender.rs
+index 8b6f913a..38d983b0 100644
+--- a/apps/larp/src/subrender.rs
++++ b/apps/larp/src/subrender.rs
+@@ -107,23 +107,35 @@ impl Live {
+ /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
+ /// by the record's address. A record's cells are never taken away: the
+ /// title clears a record it allocates, and so are they then.
+-static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
++const TRACK_SHARDS: usize = 64;
++
++#[repr(align(64))]
++struct TrackShard(std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>>);
++
++static TRACK: [TrackShard; TRACK_SHARDS] = [const { TrackShard(std::sync::RwLock::new(None)) }; TRACK_SHARDS];
++
++#[inline]
++fn track_shard(entry: usize) -> &'static TrackShard {
++    &TRACK[(entry >> 6) & (TRACK_SHARDS - 1)]
++}
+ 
+ /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
+ /// (5 to 7).
+ extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
+     let at = ((slot - BUILT) * 2 + kind).min(5);
+-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
++    let shard = track_shard(entry);
++    if let Some(cells) = shard.0.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+         return &cells[at];
+     }
+-    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
++    let mut map = shard.0.write().unwrap_or_else(|e| e.into_inner());
+     let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
+     &cells[at]
+ }
+ 
+ /// After the title cleared a record it just allocated (`entry`).
+ fn track_made(entry: usize, _: usize) {
+-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
++    let shard = track_shard(entry);
++    if let Some(cells) = shard.0.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+         for cell in cells.iter() {
+             cell.store(0, Ordering::Relaxed);
+         }
+@@ -135,9 +147,12 @@ fn track_made(entry: usize, _: usize) {
+ #[repr(C, align(16))]
+ struct View([u8; 32]);
+ 
++#[repr(align(64))]
++struct ShadowViewShard(std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>>);
++
+ /// An added thread's views of the shadow maps' depth targets, by the row,
+ /// the thread and the target.
+-static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>> = std::sync::RwLock::new(None);
++static SHADOW_VIEWS: [ShadowViewShard; TRACK_SHARDS] = [const { ShadowViewShard(std::sync::RwLock::new(None)) }; TRACK_SHARDS];
+ 
+ /// The view of target `index` of the row at `row` for the thread whose
+ /// index byte is `scaled / 16`. The title's five views of a target differ
+@@ -147,9 +162,10 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize,
+ /// again at every use so that it follows the title's making the views anew.
+ extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
+     let key = (row, scaled >> 4, index);
+-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
++    let shard = &SHADOW_VIEWS[((row >> 6) ^ index) & (TRACK_SHARDS - 1)];
++    let known = shard.0.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
+     let view = known.unwrap_or_else(|| {
+-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
++        let mut map = shard.0.write().unwrap_or_else(|e| e.into_inner());
+         *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+     });
+     unsafe {
+diff --git a/crates/larp-game/src/prompts/hook.rs b/crates/larp-game/src/prompts/hook.rs
+index 2c7d125d..999f250b 100644
+--- a/crates/larp-game/src/prompts/hook.rs
++++ b/crates/larp-game/src/prompts/hook.rs
+@@ -281,13 +281,13 @@ impl UiText {
+     }
+ }
+ 
+-/// A copy of the movie at `memory`; `None` when its header does not name
++/// The uncompressed movie at `memory`; `None` when its header does not name
+ /// an uncompressed movie of that length.
+ ///
+ /// # Safety
+ ///
+-/// `memory` names bytes the title holds readable for this call.
+-unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
++/// `memory` names bytes the title holds readable and unchanged for `'a`.
++unsafe fn movie_slice<'a>(memory: &'a InMemory<'_>) -> Option<&'a [u8]> {
+     let from = memory.address as *const u8;
+     // SAFETY: the first bytes of the ones the title names; `InMemory`
+     // names at least a header's worth.
+@@ -295,24 +295,21 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
+     if !gfx::names_movie(&header, memory.len) {
+         return None;
+     }
+-    let mut copy = Vec::with_capacity(memory.len);
+-    // SAFETY: the title names these bytes, and the copy has room for them;
+-    // they are copied, since the store reuses its buffer.
+-    unsafe {
+-        from.copy_to_nonoverlapping(copy.as_mut_ptr(), memory.len);
+-        copy.set_len(memory.len);
+-    }
+-    Some(copy.into_boxed_slice())
++    // SAFETY: `InMemory::parse` ensures `memory.address != 0` and
++    // `memory.len <= LARGEST_MOVIE_BYTES`, and the caller guarantees the
++    // bytes stay readable and unchanged for `'a`.
++    Some(unsafe { std::slice::from_raw_parts(from, memory.len) })
+ }
+ 
+ /// The redrawn copy of `original`, drawn once for each distinct original.
+ /// `None` when it is not the icon movie or cannot be drawn; an icon movie
+-/// that cannot be drawn is remembered, and not tried again.
+-fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
++/// that cannot be drawn is remembered, and not tried again. Only copies
++/// `original` onto the heap if it needs to be stored in [`KEPT`].
++fn redrawn(original: &[u8]) -> Option<&'static [u8]> {
+     let drawn_before = |kept: &Kept| {
+         kept.drawn
+             .iter()
+-            .find(|drawn| drawn.original == original)
++            .find(|drawn| drawn.original.as_ref() == original)
+             .map(|drawn| drawn.redrawn)
+     };
+     {
+@@ -320,7 +317,11 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
+         if let Some(redrawn) = drawn_before(&kept) {
+             return Some(redrawn);
+         }
+-        if kept.refused.contains(&original) {
++        if kept
++            .refused
++            .iter()
++            .any(|refused| refused.as_ref() == original)
++        {
+             return None;
+         }
+         if kept.drawn.len() >= MOST_DRAWN {
+@@ -332,7 +333,7 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
+     let fonts = OnceCell::new();
+     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
+     let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
+-    let warning = match style.redraw(&original, &glyph) {
++    let warning = match style.redraw(original, &glyph) {
+         Ok(drawn) => {
+             let drawn = drawn.into_boxed_slice();
+             let mut kept = kept();
+@@ -340,7 +341,10 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
+                 return Some(redrawn);
+             }
+             let redrawn: &'static [u8] = Box::leak(drawn);
+-            kept.drawn.push(Drawn { original, redrawn });
++            kept.drawn.push(Drawn {
++                original: Box::from(original),
++                redrawn,
++            });
+             drop(kept);
+             match style {
+                 Style::KeyCaps => tracing::info!(
+@@ -359,8 +363,13 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
+         Err(Refusal::NothingDrawn) => Warning::NothingDrawn,
+     };
+     let mut kept = kept();
+-    if kept.refused.len() < MOST_DRAWN && !kept.refused.contains(&original) {
+-        kept.refused.push(original);
++    if kept.refused.len() < MOST_DRAWN
++        && !kept
++            .refused
++            .iter()
++            .any(|refused| refused.as_ref() == original)
++    {
++        kept.refused.push(Box::from(original));
+     }
+     drop(kept);
+     warn_once(warning);
+@@ -374,8 +383,8 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
+ ///
+ /// `memory` names bytes the title holds readable for this call.
+ unsafe fn keep(memory: &InMemory) {
+-    // SAFETY: forwarded from the caller.
+-    let redrawn = unsafe { copy_of(memory) }.and_then(redrawn);
++    // SAFETY: forwarded from the caller; the slice does not outlive this call.
++    let redrawn = unsafe { movie_slice(memory) }.and_then(redrawn);
+     let mut kept = kept();
+     kept.stored.retain(|stored| stored.tag != memory.tag);
+     let Some(redrawn) = redrawn else {
+diff --git a/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp b/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp
+index 9439038d..95bdc291 100644
+--- a/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp
++++ b/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp
+@@ -5840,6 +5840,11 @@ public:
+ 
+     void WriteBlockInfoToJson(JsonWriter& json);
+ 
++    // larp: how many empty blocks stay, and the heaps of those past that go back now.
++    void SetSpareBlocks(size_t count);
++    // larp: the empty blocks held now.
++    size_t GetEmptyBlockCount();
++
+ private:
+     AllocatorPimpl* const m_hAllocator;
+     const D3D12_HEAP_PROPERTIES m_HeapProps;
+@@ -5854,10 +5859,13 @@ private:
+     ID3D12ProtectedResourceSession* const m_ProtectedSession;
+     const D3D12_RESIDENCY_PRIORITY m_ResidencyPriority;
+     PoolPimpl* const m_Pool;
+-    /* There can be at most one allocation that is completely empty - a
+-    hysteresis to avoid pessimistic case of alternating creation and destruction
+-    of a ID3D12Heap. */
+-    bool m_HasEmptyBlock;
++    /* larp: upstream keeps at most one block that is completely empty (a hysteresis
++    against making and destroying an ID3D12Heap in turn). Here empty blocks stay up to
++    m_SpareBlocks, which the layer sets by the card's room (the default is upstream's one).
++    m_EmptyBlockCount is how many there are now, kept by CreateBlock, Free and
++    CommitAllocationRequest so that Free does not scan the blocks. */
++    size_t m_SpareBlocks;
++    size_t m_EmptyBlockCount;
+     D3D12MA_RW_MUTEX m_Mutex;
+     // Incrementally sorted by sumFreeSize, ascending.
+     Vector<NormalBlock*> m_Blocks;
+@@ -8622,7 +8630,8 @@ BlockVector::BlockVector(
+     m_ProtectedSession(pProtectedSession),
+     m_ResidencyPriority(residencyPriority),
+     m_Pool(pool),
+-    m_HasEmptyBlock(false),
++    m_SpareBlocks(1),
++    m_EmptyBlockCount(0),
+     m_Blocks(hAllocator->GetAllocs()),
+     m_NextBlockId(0) {}
+ 
+@@ -8717,29 +8726,17 @@ void BlockVector::Free(Allocation* hAllocation)
+         // pBlock became empty after this deallocation.
+         if (pBlock->m_pMetadata->IsEmpty())
+         {
+-            // Already has empty Allocation. We don't want to have two, so delete this one.
+-            if ((m_HasEmptyBlock || budgetExceeded) &&
++            // larp: a block that empties stays while there are no more than m_SpareBlocks
++            // empty ones and the system's budget holds. Blocks given back the instant they
++            // emptied were followed, seconds later, by a read of the title's inside the
++            // range given back, and the device was removed.
++            ++m_EmptyBlockCount;
++            if ((m_EmptyBlockCount > m_SpareBlocks || budgetExceeded) &&
+                 blockCount > m_MinBlockCount)
+             {
+                 pBlockToDelete = pBlock;
+                 Remove(pBlock);
+-            }
+-            // We now have first empty block.
+-            else
+-            {
+-                m_HasEmptyBlock = true;
+-            }
+-        }
+-        // pBlock didn't become empty, but we have another empty block - find and free that one.
+-        // (This is optional, heuristics.)
+-        else if (m_HasEmptyBlock && blockCount > m_MinBlockCount)
+-        {
+-            NormalBlock* pLastBlock = m_Blocks.back();
+-            if (pLastBlock->m_pMetadata->IsEmpty())
+-            {
+-                pBlockToDelete = pLastBlock;
+-                m_Blocks.pop_back();
+-                m_HasEmptyBlock = false;
++                --m_EmptyBlockCount;
+             }
+         }
+ 
+@@ -8871,6 +8868,41 @@ UINT64 BlockVector::CalcMaxBlockSize() const
+     return result;
+ }
+ 
++void BlockVector::SetSpareBlocks(size_t count)
++{
++    Vector<NormalBlock*> released(m_hAllocator->GetAllocs());
++    {
++        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
++        m_SpareBlocks = count;
++        // Empty blocks tend to sit at the back (the blocks are sorted by free space), so the search runs from there.
++        for (size_t i = m_Blocks.size(); i-- > 0; )
++        {
++            if (m_EmptyBlockCount <= m_SpareBlocks || m_Blocks.size() <= m_MinBlockCount)
++            {
++                break;
++            }
++            if (!m_Blocks[i]->m_pMetadata->IsEmpty())
++            {
++                continue;
++            }
++            released.push_back(m_Blocks[i]);
++            m_Blocks.remove(i);
++            --m_EmptyBlockCount;
++        }
++    }
++    // Destroyed outside the lock, as Free does.
++    for (size_t i = 0; i < released.size(); ++i)
++    {
++        D3D12MA_DELETE(m_hAllocator->GetAllocs(), released[i]);
++    }
++}
++
++size_t BlockVector::GetEmptyBlockCount()
++{
++    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
++    return m_EmptyBlockCount;
++}
++
+ void BlockVector::Remove(NormalBlock* pBlock)
+ {
+     for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
+@@ -9069,7 +9101,7 @@ HRESULT BlockVector::CommitAllocationRequest(
+ {
+     // We no longer have an empty Allocation.
+     if (pBlock->m_pMetadata->IsEmpty())
+-        m_HasEmptyBlock = false;
++        --m_EmptyBlockCount;
+ 
+     *pAllocation = m_hAllocator->GetAllocationObjectAllocator().Allocate(m_hAllocator, size, alignment);
+     pBlock->m_pMetadata->Alloc(allocRequest, size, *pAllocation);
+@@ -9104,6 +9136,7 @@ HRESULT BlockVector::CreateBlock(
+     m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), m_ResidencyPriority);
+ 
+     m_Blocks.push_back(pBlock);
++    ++m_EmptyBlockCount; // larp: a new block is empty until the allocation that asked for it lands.
+     if (pNewBlockIndex != NULL)
+     {
+         *pNewBlockIndex = m_Blocks.size() - 1;
+@@ -10175,6 +10208,16 @@ LPCWSTR Pool::GetName() const
+     return m_Pimpl->GetName();
+ }
+ 
++void Pool::SetSpareBlocks(size_t Count)
++{
++    m_Pimpl->GetBlockVector()->SetSpareBlocks(Count);
++}
++
++size_t Pool::GetEmptyBlockCount()
++{
++    return m_Pimpl->GetBlockVector()->GetEmptyBlockCount();
++}
++
+ HRESULT Pool::BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, DefragmentationContext** ppContext)
+ {
+     D3D12MA_ASSERT(pDesc && ppContext);
+diff --git a/crates/larp-gpu/d3d12ma/D3D12MemAlloc.h b/crates/larp-gpu/d3d12ma/D3D12MemAlloc.h
+index 465678c5..6e961b7c 100644
+--- a/crates/larp-gpu/d3d12ma/D3D12MemAlloc.h
++++ b/crates/larp-gpu/d3d12ma/D3D12MemAlloc.h
+@@ -1036,6 +1036,13 @@ public:
+     */
+     LPCWSTR GetName() const;
+ 
++    /** \brief larp: sets how many completely empty blocks the pool keeps instead of releasing
++    them, and releases at once the empty blocks past that. The default is one, as upstream. */
++    void SetSpareBlocks(size_t Count);
++
++    /** \brief larp: the completely empty blocks the pool holds now. */
++    size_t GetEmptyBlockCount();
++
+     /** \brief Begins defragmentation process of the current pool.
+ 
+     \param pDesc Structure filled with parameters of defragmentation.
+diff --git a/crates/larp-gpu/d3d12ma/shim.cpp b/crates/larp-gpu/d3d12ma/shim.cpp
+index 9502f529..763baa36 100644
+--- a/crates/larp-gpu/d3d12ma/shim.cpp
++++ b/crates/larp-gpu/d3d12ma/shim.cpp
+@@ -171,15 +171,25 @@ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
+     *taken = own.Stats.AllocationBytes;
+ }
+ 
+-// The pools' heaps: their count and bytes (a pass over them, for a line said now and then). What
+-// `larp_d3d12ma_bytes` counts beyond these bytes is in heaps of one texture.
+-extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) {
++// The pools' heaps: their count and bytes (a pass over them, for a line said now and then), and how
++// many of them are empty and kept. What `larp_d3d12ma_bytes` counts beyond these bytes is in heaps
++// of one texture.
++extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes, UINT64* spare) {
+     *count = 0;
+     *bytes = 0;
++    *spare = 0;
+     for (D3D12MA::Pool* pool : heaps->pools) {
+         D3D12MA::Statistics s = {};
+         pool->GetStatistics(&s);
+         *count += s.BlockCount;
+         *bytes += s.BlockBytes;
++        *spare += pool->GetEmptyBlockCount();
+     }
+ }
++
++// How many empty heaps each pool keeps instead of giving them back to the driver (the number is
++// `crate::cardmem`'s word); the empty heaps of a pool past `count` go back now. A heap given back
++// the moment it empties had a late read of the title's land in its range.
++extern "C" void larp_d3d12ma_spares(Heaps* heaps, UINT64 count) {
++    for (D3D12MA::Pool* pool : heaps->pools) pool->SetSpareBlocks(static_cast<size_t>(count));
++}
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 6bf74340..a53cf42c 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -177,7 +177,30 @@ fn look() -> (Option<Figures>, u64) {
+     if l.figures.is_some_and(|f| f.used > f.target()) {
+         add(LOOKS_OVER, 1);
+     }
+-    (l.figures, l.heaps)
++    let (figures, heaps) = (l.figures, l.heaps);
++    drop(l);
++    crate::texheap::keep_spares(spare_blocks(figures));
++    (figures, heaps)
++}
++
++/// Empty heaps each of the streamed textures' pools keeps while the use is
++/// at or under the target: 64 of them, 4 GiB of a pool.
++pub(crate) const SPARES_ROOM: usize = 64;
++/// The same while the use is over the target, or the system reports no
++/// figures.
++pub(crate) const SPARES_TIGHT: usize = 2;
++
++/// How many empty heaps each of the streamed textures' pools keeps, by the
++/// card's memory: [`SPARES_ROOM`] with the use at or under the target (the
++/// kept heaps are in the use, so they go as soon as it passes), else
++/// [`SPARES_TIGHT`]. Said to the allocator at each look (`crate::texheap`
++/// `keep_spares`), the one place the layer reads the use against the
++/// target once a frame.
++pub(crate) fn spare_blocks(figures: Option<Figures>) -> usize {
++    match figures {
++        Some(f) if f.used <= f.target() => SPARES_ROOM,
++        _ => SPARES_TIGHT,
++    }
+ }
+ 
+ /// The card's memory as the layer goes by it this frame; `None`: the
+@@ -330,9 +353,9 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
+     let named: u64 = by.iter().sum();
+     by[Class::Required as usize] += f.used.saturating_sub(named);
+     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
+-    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
++    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all, spare]| {
+         format!(
+-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
++            "; the streamed textures' heaps: {blocks} of {} MB, {spare} of them empty and kept, {} MB in heaps of one texture",
+             mb(crate::texheap::BLOCK),
+             mb(all.saturating_sub(pooled))
+         )
+@@ -358,3 +381,53 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
+         mb(c[PLACED_SMALL_SAVED]),
+     )
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::{Figures, SPARES_ROOM, SPARES_TIGHT, spare_blocks};
++
++    const GB: u64 = 1 << 30;
++
++    fn figures(budget: u64, used: u64) -> Option<Figures> {
++        Some(Figures { budget, system: budget, used })
++    }
++
++    #[test]
++    fn heaps_are_kept_while_the_use_is_under_the_target() {
++        let f = figures(16 * GB, 8 * GB);
++        assert!(8 * GB < f.unwrap().target());
++        assert_eq!(spare_blocks(f), SPARES_ROOM);
++    }
++
++    #[test]
++    fn heaps_are_kept_with_the_use_at_the_target() {
++        let target = figures(16 * GB, 0).unwrap().target();
++        assert_eq!(spare_blocks(figures(16 * GB, target)), SPARES_ROOM);
++    }
++
++    #[test]
++    fn few_heaps_are_kept_once_the_use_passes_the_target() {
++        let target = figures(16 * GB, 0).unwrap().target();
++        assert_eq!(spare_blocks(figures(16 * GB, target + 1)), SPARES_TIGHT);
++        assert_eq!(spare_blocks(figures(16 * GB, 16 * GB)), SPARES_TIGHT);
++    }
++
++    #[test]
++    fn the_count_drops_when_the_use_rises_and_returns_when_it_falls() {
++        let counts = [8 * GB, 15 * GB + GB / 2, 9 * GB].map(|used| spare_blocks(figures(16 * GB, used)));
++        assert_eq!(counts, [SPARES_ROOM, SPARES_TIGHT, SPARES_ROOM]);
++    }
++
++    #[test]
++    fn few_heaps_are_kept_with_no_figures() {
++        assert_eq!(spare_blocks(None), SPARES_TIGHT);
++    }
++
++    #[test]
++    fn a_small_card_follows_its_own_target() {
++        let f = figures(4 * GB, 3 * GB);
++        assert!(3 * GB < f.unwrap().target());
++        assert_eq!(spare_blocks(f), SPARES_ROOM);
++        assert_eq!(spare_blocks(figures(4 * GB, 4 * GB - (200 << 20))), SPARES_TIGHT);
++    }
++}
+diff --git a/crates/larp-gpu/src/descriptor.rs b/crates/larp-gpu/src/descriptor.rs
+index 545b1eea..46fff106 100644
+--- a/crates/larp-gpu/src/descriptor.rs
++++ b/crates/larp-gpu/src/descriptor.rs
+@@ -1357,7 +1357,7 @@ static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
+ static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ /// Entries [`ENDED`] keeps: after more releases than this between two asks,
+ /// the asker is told that it does not have them all.
+-const ENDED_LOG: usize = 1 << 14;
++const ENDED_LOG: usize = 1 << 16;
+ 
+ /// How many table entries releases have ended so far. A record read after
+ /// this count names a view a later release ends only with a later count.
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index 0ce8bc52..63b676fb 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -93,6 +93,8 @@ pub(crate) struct HostHeap {
+     /// released the resource may still be read, and a freed host resource
+     /// read there is a GPU page fault (the console reads stale memory).
+     kept: Vec<Mutex<Option<ID3D12Resource>>>,
++    /// Set if any dynamic slot (`>= dynamic_base`) has ever stored a resource in `kept`.
++    dynamic_kept: std::sync::atomic::AtomicBool,
+     /// Where the search for free dynamic slots starts, and which are taken
+     /// (by lists not yet reset).
+     next: Mutex<(u32, Vec<bool>)>,
+@@ -550,6 +552,7 @@ impl HostHeap {
+             // `HostHeap::heap_view`; with the loop report its second is
+             // the report's, `crate::loopreport`.)
+             next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
++            dynamic_kept: std::sync::atomic::AtomicBool::new(false),
+             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
+             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+             strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
+@@ -1480,6 +1483,9 @@ impl HostHeap {
+         if let Some(resource) = &resource {
+             crate::host::shown_after_let_go(resource, index, "kept by the slot");
+         }
++        if index >= self.dynamic_base && resource.is_some() {
++            self.dynamic_kept.store(true, std::sync::atomic::Ordering::Release);
++        }
+         if let Some(slot) = self.kept.get(index as usize) {
+             let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+             // A running submission may still read the old resource through
+@@ -1499,6 +1505,9 @@ impl HostHeap {
+         use windows::core::Interface;
+         #[cfg(feature = "diagnostics")]
+         crate::host::shown_after_let_go(resource, index, "kept by the slot");
++        if index >= self.dynamic_base {
++            self.dynamic_kept.store(true, std::sync::atomic::Ordering::Release);
++        }
+         if let Some(slot) = self.kept.get(index as usize) {
+             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+             if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
+diff --git a/crates/larp-gpu/src/descriptor/stage.rs b/crates/larp-gpu/src/descriptor/stage.rs
+index f90af1ff..8ad9216b 100644
+--- a/crates/larp-gpu/src/descriptor/stage.rs
++++ b/crates/larp-gpu/src/descriptor/stage.rs
+@@ -145,7 +145,7 @@ const SWEEP_FRAMES: u64 = 4;
+ const FRAMED_MOST: usize = 1 << 15;
+ /// Changes of host copies kept for those that ask what was told since a
+ /// count ([`met_since`], [`changes_in`]).
+-const LOG: usize = 4096;
++const LOG: usize = 65536;
+ const BUFFER: u32 = 1;
+ 
+ /// On lines of memory of its own (64 bytes each): what recording threads
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index ba13aa4f..3ad44f5a 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -289,6 +289,12 @@ pub(crate) fn on() -> bool {
+     upscaler() != OWN
+ }
+ 
++/// Whether an external PC upscaler (DLSS, FSR, or DittoSR) is enabled and
++/// ready to answer instead of the title's built-in temporal upscaler.
++pub fn external_active() -> bool {
++    NOT_USED.get().is_none() && upscaler_of(asked_for()) != OWN
++}
++
+ /// The title's frame reset is about to set its output and render size, the
+ /// first thing it makes again: what is asked is taken from here on.
+ pub fn resetting() {
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 5c6f7cf4..6ee04f8f 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -2921,11 +2921,16 @@ impl State {
+     ) -> u32 {
+         use larp_shader::emit::{
+             USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
++            USER_ZERO,
+         };
+         // Set between the parts of a large dispatch (`group_base`).
+         if kind == USER_GROUP_BASE {
+             return 0;
+         }
++        // Added to the row of every other user-data read (`USER_ZERO`).
++        if kind == USER_ZERO {
++            return 0;
++        }
+         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
+         if kind == USER_QUAD_MASK {
+             return self.quad_bits;
+@@ -3265,8 +3270,7 @@ impl State {
+             self.host_pipeline = p.pso.as_raw() as usize;
+             list.used_pipeline(&p.name);
+             // The title may release the pipeline before it submits the list.
+-            list.keep(&p.pso);
+-            list.keep(&p.root);
++            list.keep_pair(&p.pso, &p.root);
+         }
+         for stage in &p.stages {
+             let t = stage.translated();
+diff --git a/crates/larp-gpu/src/frame.rs b/crates/larp-gpu/src/frame.rs
+index accbc6ae..aac88e25 100644
+--- a/crates/larp-gpu/src/frame.rs
++++ b/crates/larp-gpu/src/frame.rs
+@@ -154,10 +154,14 @@ pub(crate) extern "system" fn wait(
+     }
+     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
+     let hr = if wait > limit {
+-        std::thread::sleep(limit);
++        if !limit.is_zero() {
++            std::thread::sleep(limit);
++        }
+         TIMEOUT
+     } else {
+-        std::thread::sleep(wait);
++        if !wait.is_zero() {
++            std::thread::sleep(wait);
++        }
+         last(kind).fetch_max(tick, Ordering::Relaxed);
+         S_OK
+     };
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index be553a49..2109f254 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -3149,6 +3149,8 @@ fn create() -> windows::core::Result<Host> {
+         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
+             .ok();
++        // NVIDIA's graphics stages read user data at rows the driver cannot know
++        // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen.
+         let nvidia = adapter
+             .as_ref()
+             .and_then(|a| a.GetDesc1().ok())
+@@ -3967,6 +3969,14 @@ pub(crate) fn dred_on() -> bool {
+     *ON.get_or_init(|| larp_core::switch::on("LARP_D3D12_DRED"))
+ }
+ 
++fn dred_markers_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var("LARP_D3D12_DRED")
++            .is_ok_and(|v| v.eq_ignore_ascii_case("markers"))
++    })
++}
++
+ /// Indirect mesh dispatches since the last frame line: the largest group
+ /// count a record asked for, and the groups asked in all (from the lists'
+ /// budget buffers, a run late).
+@@ -12264,7 +12274,7 @@ impl HostList {
+     /// command of the layer's own has no marker before it.
+     #[cfg(not(feature = "diagnostics"))]
+     pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
+-        if dred_on() {
++        if dred_markers_on() {
+             self.marker(what(), None);
+         }
+     }
+@@ -12428,8 +12438,11 @@ impl HostList {
+             && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+     }
+ 
+-    /// Notes a pipeline the list binds.
++    /// Notes a pipeline the list binds (only when DRED or diagnostics are enabled).
+     pub(crate) fn used_pipeline(&self, name: &str) {
++        if !cfg!(feature = "diagnostics") && !dred_on() {
++            return;
++        }
+         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+         if !pipelines.contains(name) {
+             pipelines.insert(name.to_owned());
+@@ -13127,6 +13140,21 @@ impl HostList {
+         self.deferred().kept_ids.contains(&(object.as_raw() as usize))
+     }
+ 
++    /// Keeps two objects alive until the list is reset under a single lock.
++    pub(crate) fn keep_pair(&self, a: &impl Interface, b: &impl Interface) {
++        let mut deferred = self.deferred();
++        if deferred.kept_ids.insert(a.as_raw() as usize)
++            && let Ok(obj) = a.cast::<windows::core::IUnknown>()
++        {
++            deferred.kept.push(obj);
++        }
++        if deferred.kept_ids.insert(b.as_raw() as usize)
++            && let Ok(obj) = b.cast::<windows::core::IUnknown>()
++        {
++            deferred.kept.push(obj);
++        }
++    }
++
+     /// Whether this is the list's first sight of `id` since its reset: the
+     /// address of a thing alive that the list then holds as one
+     /// ([`HostList::hold`]), among the objects' own ([`HostList::keep`]).
+@@ -18434,13 +18462,22 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
+             bottom: height as i32,
+         };
+         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
++        // FurrVI: a pre-compile run (LARP_PRECOMPILE=1, which the launcher may start by itself in the
++        // background) has no one watching: its window is made off the screen, out of the taskbar and never
++        // activated, and still drawn into as any other.
++        let quiet = std::env::var_os("LARP_PRECOMPILE").is_some_and(|v| v == "1");
++        let (ex, x, y) = if quiet {
++            (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, -32000, -32000)
++        } else {
++            (WINDOW_EX_STYLE(0), CW_USEDEFAULT, CW_USEDEFAULT)
++        };
+         CreateWindowExW(
+-            WINDOW_EX_STYLE(0),
++            ex,
+             CLASS,
+             w!("larp"),
+             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+-            CW_USEDEFAULT,
+-            CW_USEDEFAULT,
++            x,
++            y,
+             rect.right - rect.left,
+             rect.bottom - rect.top,
+             None,
 diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
-index 1a9d2d6..a7309ae 100644
+index a1854c14..be7062ea 100644
 --- a/crates/larp-gpu/src/pipeline/blobs.rs
 +++ b/crates/larp-gpu/src/pipeline/blobs.rs
-@@ -679,6 +679,14 @@ pub(crate) fn save_soon() {
+@@ -944,13 +944,37 @@ pub(crate) fn save_soon() {
      send(Job::Created);
  }
  
+-/// At the end (`end_title`): waits up to 2 s for the
+-/// writer's queue to be written, then says the counts.
 +/// Waits up to `max` for the writer's queue to be written (precompile runs).
 +pub(crate) fn drain(max: Duration) {
 +    let began = Instant::now();
@@ -133,32 +1006,74 @@ index 1a9d2d6..a7309ae 100644
 +    }
 +}
 +
- /// At the end (`end_title`): waits up to 2 s for the
- /// writer's queue to be written, then says the counts.
++/// At the end (`end_title`): waits for the writer's queue to be written, then says the counts.
++///
++/// FurrVI: the whole queue, up to `LARP_BLOB_END_WAIT_S` (300 s), not 2 s. The writer runs below normal
++/// priority and falls far behind while a start makes thousands of pipelines; a run closed then lost what it
++/// had made but not yet written, and the next start made it all again.
  pub(crate) fn end() {
++    let max = std::env::var("LARP_BLOB_END_WAIT_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(300);
+     let began = Instant::now();
+-    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
++    let mut said = Instant::now();
++    let left = COUNTS.queue.load(Relaxed);
++    if left > 0 {
++        tracing::info!(left, max_s = max, "pipeline blobs: writing the queue before the end");
++    }
++    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(max) {
++        if said.elapsed() >= Duration::from_secs(5) {
++            said = Instant::now();
++            tracing::info!(left = COUNTS.queue.load(Relaxed), "pipeline blobs: still writing before the end");
++        }
+         std::thread::sleep(Duration::from_millis(10));
+     }
++    if left > 0 {
++        tracing::info!(left = COUNTS.queue.load(Relaxed), ms = began.elapsed().as_millis() as u64, "pipeline blobs: queue written at the end");
++    }
+     say("the end");
+ }
+ 
+diff --git a/crates/larp-gpu/src/pipeline/created.rs b/crates/larp-gpu/src/pipeline/created.rs
+index 9422909d..0bc229de 100644
+--- a/crates/larp-gpu/src/pipeline/created.rs
++++ b/crates/larp-gpu/src/pipeline/created.rs
+@@ -1080,6 +1080,13 @@ pub(crate) fn read_listed(
+     Ok(ListedRead { keys, whole, shaders: stored.hashes(), shaders_whole, fingerprints, without_shader })
+ }
+ 
++/// FurrVI: every record of the created list on disk (the precompile run counts them).
++pub(crate) fn visit_list(mut visit: impl FnMut(Listed<'_>)) {
++    if let Some(bytes) = super::blobs::dir().and_then(|dir| std::fs::read(dir.join(FILE)).ok()) {
++        visit_listed(&bytes, |l| visit(l));
++    }
++}
++
+ #[cfg(test)]
+ fn parse(bytes: &[u8]) -> (Vec<Listed<'_>>, u64) {
+     let mut records = Vec::new();
 diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
-index 72e240f..b036a32 100644
+index af5a5848..e92b0a79 100644
 --- a/crates/larp-gpu/src/pipeline/make.rs
 +++ b/crates/larp-gpu/src/pipeline/make.rs
-@@ -994,6 +994,7 @@ fn progress() {
-         let mut batch_from = FINISHED.load(Ordering::Relaxed);
+@@ -1632,6 +1632,7 @@ fn progress() {
+         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
          let mut empty_since: Option<Instant> = None;
-         let mut shown: Option<(u64, u64)> = None;
+         let mut shown: Option<(u64, u64, bool)> = None;
 +        let mut last_said = Instant::now();
+         let mut last_commit_sample = Instant::now();
+         let mut commit_warning_active = false;
          loop {
-             std::thread::sleep(Duration::from_millis(250));
-             let waiting = WAITING.load(Ordering::Relaxed);
-@@ -1005,6 +1006,9 @@ fn progress() {
-                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                     HOLD.store(false, Ordering::Relaxed);
-                     tracing::info!(made, "pipelines: every queued one is made, the title gets its input");
+@@ -1694,6 +1695,9 @@ fn progress() {
+                             "pipelines (LARP_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
+                         );
+                     }
 +                    if precompile_only() {
 +                        precompile_exit(made);
 +                    }
-                 }
-                 if !HOLD.load(Ordering::Relaxed) {
-                     batch_from = FINISHED.load(Ordering::Relaxed);
-@@ -1016,6 +1020,10 @@ fn progress() {
+                     if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
+                         preload_done(made);
+                     }
+@@ -1710,6 +1714,10 @@ fn progress() {
              } else {
                  empty_since = None;
              }
@@ -166,10 +1081,10 @@ index 72e240f..b036a32 100644
 +                last_said = Instant::now();
 +                tracing::info!(made, of, "pipelines: precompile progress");
 +            }
-             if (hold || of >= SHOWN_FROM) && shown != Some((made, of)) {
-                 shown = Some((made, of));
-                 crate::overlay::show_at_top(progress_panel(made, of));
-@@ -1028,6 +1036,38 @@ fn progress() {
+             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
+                 shown = Some((made, of, loading_cache));
+                 crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+@@ -1723,6 +1731,39 @@ fn progress() {
      }
  }
  
@@ -189,7 +1104,8 @@ index 72e240f..b036a32 100644
 +    super::blobs::drain(Duration::from_secs(600));
 +    super::blobs::save_created();
 +    super::blobs::end();
-+    let listed = super::created::list().len();
++    let mut listed = 0usize;
++    super::created::visit_list(|_| listed += 1);
 +    tracing::info!(
 +        made,
 +        listed,
@@ -205,14 +1121,97 @@ index 72e240f..b036a32 100644
 +    std::process::exit(if listed == 0 { 3 } else { 0 });
 +}
 +
- /// The progress panel: the count, and a bar under it.
- fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
-     use crate::overlay::{Band, Panel, Row, Span, Tone};
+ /// The progress panel: the count, and a bar under it, the panel widened
+ /// for a title longer than the English one ([`crate::overlay::Panel::fit`]).
+ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index f1839c37..a3b76419 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -443,7 +443,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
+ /// the loop limit (`larp_shader::emit::loop_limit`), the view heap's null
+ /// slot (`view_heap_limit`) and the end of the title's slots there
+ /// (`view_title_limit`), whether the host runs waves of 32
+-/// (`host_uses_wave32`), every switch a translation reads
++/// (`host_uses_wave32`), whether the host is NVIDIA's (`host_nvidia`), every switch a translation reads
+ /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
+ /// hashes the same settings, by the same accessors, the switches by name
+ /// whatever their prefix, so none is left to [`blob_env`]; the sources, that
+@@ -459,6 +459,7 @@ fn translation_settings() -> [u8; 32] {
+     hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
+     hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+     hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
++    hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
+     for name in larp_shader::SWITCHES {
 diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
-index 340af7c..e1964c4 100644
+index 97ea19e7..7240f409 100644
 --- a/crates/larp-gpu/src/rt.rs
 +++ b/crates/larp-gpu/src/rt.rs
-@@ -219,6 +219,12 @@ fn made() -> Option<&'static Ready> {
+@@ -109,6 +109,61 @@ use crate::askwhy::{Ask, Who};
+ use crate::host::{HostList, host, transition};
+ use crate::sparse::{Class, Span, Sparse};
+ 
++/// Parse an opt-in boolean environment variable (`1`, `on`, `true`, `yes` enable;
++/// unset or any other value stays off).
++fn rt_env_opt_in(value: Option<&str>) -> bool {
++    value.is_some_and(|v| {
++        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
++    })
++}
++
++/// Force `PREFER_FAST_BUILD` (clearing `PREFER_FAST_TRACE`) on top-level
++/// acceleration structures (`LARP_RT_FAST_BUILD_TLAS`, opt-in default OFF):
++/// applied in [`header`] so `prebuild` and `build` agree on TLAS and scratch sizes.
++#[inline]
++fn fast_build_tlas() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = rt_env_opt_in(std::env::var("LARP_RT_FAST_BUILD_TLAS").ok().as_deref());
++        if on {
++            tracing::info!("opt-in PREFER_FAST_BUILD enabled for top-level RT structures (LARP_RT_FAST_BUILD_TLAS)");
++        }
++        on
++    })
++}
++
++/// Force `PREFER_FAST_BUILD` (clearing `PREFER_FAST_TRACE`) on dynamic/refittable
++/// bottom-level acceleration structures (`ALLOW_UPDATE` or `PERFORM_UPDATE`,
++/// `LARP_RT_FAST_BUILD_DYNAMIC_BLAS`, opt-in default OFF): applied in [`header`] so
++/// `prebuild`, initial `build`, and `PERFORM_UPDATE` always agree on BLAS and scratch
++/// sizes, leaving static world BLASes on `PREFER_FAST_TRACE`.
++#[inline]
++fn fast_build_dynamic_blas() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = rt_env_opt_in(std::env::var("LARP_RT_FAST_BUILD_DYNAMIC_BLAS").ok().as_deref());
++        if on {
++            tracing::info!(
++                "opt-in PREFER_FAST_BUILD enabled for dynamic bottom-level RT structures (LARP_RT_FAST_BUILD_DYNAMIC_BLAS)"
++            );
++        }
++        on
++    })
++}
++
++const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
++const PERFORM_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
++const PREFER_FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
++const PREFER_FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
++
++#[inline]
++fn effective_flags(top: bool, raw_flags: u32, fast_tlas: bool, fast_dynamic_blas: bool) -> u32 {
++    let flags = raw_flags & 0x3F;
++    let force_fast = (top && fast_tlas)
++        || (!top && fast_dynamic_blas && flags & (ALLOW_UPDATE | PERFORM_UPDATE) != 0);
++    if force_fast { (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD } else { flags }
++}
++
+ /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
+ /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
+ /// says the pool's most used.
+@@ -222,6 +277,12 @@ fn made() -> Option<&'static Ready> {
  
  fn make_ready() -> Option<Ready> {
      let _zone = larp_tracy::zone!("ray tracing: set-up");
@@ -223,5 +1222,2366 @@ index 340af7c..e1964c4 100644
 +        return None;
 +    }
      let host = host()?;
-     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
-     // SAFETY: a plain query into a struct of its size.
+     let tier = crate::host::raytracing_tier(&host.device).unwrap_or(0);
+     TIER.store(tier as u64, Ordering::Relaxed);
+@@ -242,11 +303,22 @@ fn make_ready() -> Option<Ready> {
+         return None;
+     };
+     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+-    let dwords = COUNTS_DWORDS;
+-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
++    #[cfg(feature = "diagnostics")]
++    let (counts, counts_data) = match counts_heap_for(true) {
++        CountsHeap::CpuShared => {
++            let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES)?;
++            // SAFETY: the mapping of a buffer of that many bytes.
++            unsafe { std::ptr::write_bytes(data, 0, COUNTS_BYTES as usize) };
++            (counts, data as usize)
++        }
++        CountsHeap::DeviceLocal => unreachable!(),
++    };
++    #[cfg(not(feature = "diagnostics"))]
++    let counts = match counts_heap_for(false) {
++        CountsHeap::DeviceLocal => host.uav_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES)?,
++        CountsHeap::CpuShared => unreachable!(),
++    };
+     crate::host::name(&counts, || "host ray tracing counts".into());
+-    // SAFETY: the mapping of a buffer of that many bytes.
+-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
+     let empty = make_empty(host, &device)?;
+     // SAFETY: live buffers owned by `Ready` for the process lifetime.
+     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
+@@ -260,7 +332,7 @@ fn make_ready() -> Option<Ready> {
+         counts,
+         counts_gpu,
+         #[cfg(feature = "diagnostics")]
+-        counts_data: data as usize,
++        counts_data,
+         copies,
+     })
+ }
+@@ -311,6 +383,29 @@ const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
+ /// Dwords of the counts buffer.
+ const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+ 
++/// Byte size of the counts buffer (`u252`).
++const COUNTS_BYTES: u64 = (COUNTS_DWORDS as u64) * 4;
++
++/// Heap selection for `Ready::counts` (`u252`).
++///
++/// Only `diagnostics` builds read `counts_data` on the CPU (every 5 s). Non-diagnostics
++/// builds bind `counts` exclusively as a GPU root UAV, so allocating it in device-local
++/// `DEFAULT` VRAM avoids PCIe L0 atomic serialization when full-screen RT replacement
++/// shaders (6 V-buffer passes) and `INSTANCES` execute `InterlockedAdd` on `u252`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum CountsHeap {
++    DeviceLocal,
++    CpuShared,
++}
++
++const fn counts_heap_for(diagnostics: bool) -> CountsHeap {
++    if diagnostics {
++        CountsHeap::CpuShared
++    } else {
++        CountsHeap::DeviceLocal
++    }
++}
++
+ // ---- the pool ----
+ 
+ /// A range of the pool: a bottom level's copy of its triangles' positions, or a top level's
+@@ -2547,7 +2642,13 @@ fn header(at: u64) -> Result<Header, Refusal> {
+     if count > 0 && layout != 0 {
+         return Err(Refusal::Layout);
+     }
+-    Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
++    let top = kind == 0;
++    Ok(Header {
++        top,
++        flags: effective_flags(top, flags, fast_build_tlas(), fast_build_dynamic_blas()),
++        count,
++        descs,
++    })
+ }
+ 
+ /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
+@@ -5190,4 +5291,67 @@ mod live_parts_tests {
+         // SAFETY: valid COM blob returned by D3DCompile.
+         assert!(unsafe { blob.GetBufferSize() } > 0);
+     }
++    #[test]
++    fn counts_buffer_uses_device_local_vram_without_diagnostics_and_covers_all_slots() {
++        use super::{
++            COUNT_DWORDS, COUNTS_BYTES, COUNTS_DWORDS, CountsHeap, POSITION_COUNTS, POSITION_COUNTS_AT,
++            counts_heap_for,
++        };
++
++        assert_eq!(counts_heap_for(false), CountsHeap::DeviceLocal);
++        assert_eq!(counts_heap_for(true), CountsHeap::CpuShared);
++        #[cfg(not(feature = "diagnostics"))]
++        assert_eq!(counts_heap_for(cfg!(feature = "diagnostics")), CountsHeap::DeviceLocal);
++        #[cfg(feature = "diagnostics")]
++        assert_eq!(counts_heap_for(cfg!(feature = "diagnostics")), CountsHeap::CpuShared);
++
++        // Buffer must cover both translated-site + instance-miss counters and the 16 replacement
++        // position counters starting at byte 34000 (RT_COUNTS_AT).
++        assert_eq!(COUNTS_BYTES, u64::from(COUNTS_DWORDS) * 4);
++        assert!(COUNTS_BYTES >= u64::from(COUNT_DWORDS) * 4);
++        assert!(COUNTS_BYTES >= 34000 + u64::from(POSITION_COUNTS) * 4);
++        assert_eq!(POSITION_COUNTS_AT * 4, 34000);
++    }
++
++    #[test]
++    fn effective_flags_overrides_tlas_and_dynamic_blas_only_when_enabled() {
++        use super::{
++            ALLOW_COMPACTION, ALLOW_UPDATE, PERFORM_UPDATE, PREFER_FAST_BUILD, PREFER_FAST_TRACE,
++            effective_flags, rt_env_opt_in,
++        };
++
++        assert!(rt_env_opt_in(Some("1")));
++        assert!(rt_env_opt_in(Some(" on ")));
++        assert!(rt_env_opt_in(Some("TRUE")));
++        for off in [None, Some(""), Some("0"), Some("off"), Some("false")] {
++            assert!(!rt_env_opt_in(off), "{off:?}");
++        }
++
++        let dynamic_raw = ALLOW_UPDATE | ALLOW_COMPACTION | PREFER_FAST_TRACE | 0x80;
++        let static_raw = ALLOW_COMPACTION | PREFER_FAST_TRACE | 0x80;
++
++        // Disabled: only masks to 0x3F.
++        assert_eq!(effective_flags(true, dynamic_raw, false, false), dynamic_raw & 0x3F);
++        assert_eq!(effective_flags(false, dynamic_raw, false, false), dynamic_raw & 0x3F);
++
++        // TLAS enabled: clears PREFER_FAST_TRACE and sets PREFER_FAST_BUILD on TLAS only.
++        assert_eq!(
++            effective_flags(true, dynamic_raw, true, false),
++            ((dynamic_raw & 0x3F) & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
++        );
++        assert_eq!(effective_flags(false, dynamic_raw, true, false), dynamic_raw & 0x3F);
++
++        // Dynamic BLAS enabled: ALLOW_UPDATE and PERFORM_UPDATE BLASes force PREFER_FAST_BUILD;
++        // static BLASes stay on PREFER_FAST_TRACE.
++        assert_eq!(
++            effective_flags(false, dynamic_raw, false, true),
++            ((dynamic_raw & 0x3F) & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
++        );
++        let update_raw = PERFORM_UPDATE | PREFER_FAST_TRACE;
++        assert_eq!(
++            effective_flags(false, update_raw, false, true),
++            (update_raw & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
++        );
++        assert_eq!(effective_flags(false, static_raw, false, true), static_raw & 0x3F);
++    }
+ }
+diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
+index 89c04057..9a908107 100644
+--- a/crates/larp-gpu/src/shader_cache.rs
++++ b/crates/larp-gpu/src/shader_cache.rs
+@@ -75,6 +75,9 @@ fn build() -> &'static [u8; 32] {
+         // for them then): known once the host is made, as it is now.
+         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
++        // And whether the host is NVIDIA's, whose graphics stages read user
++        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
++        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+         // So are the switches a translation reads: without them here a
+         // run with a translator switch set is served the translations an
+         // earlier run of the same executable cached with the switch unset.
+diff --git a/crates/larp-gpu/src/texheap.rs b/crates/larp-gpu/src/texheap.rs
+index 28da719c..41d97185 100644
+--- a/crates/larp-gpu/src/texheap.rs
++++ b/crates/larp-gpu/src/texheap.rs
+@@ -23,6 +23,15 @@
+ //! same, counted: it is one the title shows. A texture larger than a heap
+ //! has a heap of its own, counted.
+ //!
++//! A heap that empties is kept, up to a count (`keep_spares`, which
++//! `crate::cardmem` sets by the card's room, `crate::cardmem::spare_blocks`),
++//! and goes back to the driver only past it. A heap given back the moment
++//! its last texture went was followed, seconds later, by a read of the
++//! title's inside the range given back and a device removal; the title on
++//! the console cuts its textures from ranges it owns, where a late read of
++//! a texture gone finds old data and never faults. Kept heaps are counted
++//! with the budget's line.
++//!
+ //! A texture that takes 128 KiB or less at the default 64 KiB is placed
+ //! on 4 KiB instead where the host allows it and it then takes less
+ //! (`d3d12ma/shim.cpp` `on_4k`): the title streams tens of thousands of
+@@ -39,6 +48,7 @@
+ 
+ use std::ffi::c_void;
+ use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
+ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+@@ -58,7 +68,8 @@ unsafe extern "C" {
+         saved: *mut u64,
+     ) -> HRESULT;
+     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
+-    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
++    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
++    fn larp_d3d12ma_spares(heaps: *mut c_void, count: u64);
+ }
+ 
+ /// The size of a heap of the pools': textures of up to this are cut from
+@@ -75,6 +86,11 @@ unsafe impl Sync for Allocator {}
+ 
+ static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
+ 
++/// How many empty heaps each pool keeps, as last said by [`keep_spares`];
++/// the allocator takes it at its making, which may come after the first
++/// word.
++static SPARES: AtomicU64 = AtomicU64::new(crate::cardmem::SPARES_TIGHT as u64);
++
+ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+     ALLOCATOR
+         .get_or_init(|| {
+@@ -86,6 +102,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+                     let mut allocator = std::ptr::null_mut();
+                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
++                    larp_d3d12ma_spares(allocator, SPARES.load(Ordering::Relaxed));
+                     Ok(Allocator(allocator))
+                 })()
+             };
+@@ -176,16 +193,31 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
+     Some([heaps, taken])
+ }
+ 
+-/// The pools' heaps, their count and bytes, and the bytes of all the
+-/// allocator's heaps (the rest are heaps of one texture); `None` before
+-/// the first texture. A pass over the heaps: for a line, not a frame.
+-pub(crate) fn blocks() -> Option<[u64; 3]> {
++/// The pools' heaps, their count and bytes, the bytes of all the
++/// allocator's heaps (the rest are heaps of one texture), and how many of
++/// the pools' heaps are empty and kept; `None` before the first texture. A
++/// pass over the heaps: for a line, not a frame.
++pub(crate) fn blocks() -> Option<[u64; 4]> {
+     let allocator = ALLOCATOR.get()?.as_ref()?;
+-    let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
++    let (mut count, mut pooled, mut spare, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64, 0u64);
+     // SAFETY: the allocator is live for the run; the out pointers are ours.
+     unsafe {
+-        larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
++        larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled, &mut spare);
+         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
+     }
+-    Some([count, pooled, all])
++    Some([count, pooled, all, spare])
++}
++
++/// Says how many empty heaps each of the pools keeps; the empty ones past
++/// it go back to the driver now, and the allocator gives back no heap of
++/// the pools that empties while there are no more than that. The number is
++/// `crate::cardmem::spare_blocks`'s. Said once a frame, and passed on to
++/// the pools only when it changes: their locks are not taken every frame.
++pub(crate) fn keep_spares(count: usize) {
++    if SPARES.swap(count as u64, Ordering::Relaxed) == count as u64 {
++        return;
++    }
++    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return };
++    // SAFETY: the allocator is live for the run.
++    unsafe { larp_d3d12ma_spares(allocator.0, count as u64) };
+ }
+diff --git a/crates/larp-hle/src/host.rs b/crates/larp-hle/src/host.rs
+index 03110c23..b2a2ace1 100644
+--- a/crates/larp-hle/src/host.rs
++++ b/crates/larp-hle/src/host.rs
+@@ -121,9 +121,11 @@ mod imp {
+ 
+     fn module(dll: &str) -> Option<usize> {
+         let key = dll.to_ascii_lowercase();
+-        let mut cache = MODULES.lock().unwrap_or_else(|e| e.into_inner());
+-        if let Some(&m) = cache.get(&key) {
+-            return Some(m);
++        {
++            let cache = MODULES.lock().unwrap_or_else(|e| e.into_inner());
++            if let Some(&m) = cache.get(&key) {
++                return Some(m);
++            }
+         }
+         let name = CString::new(key.as_str()).ok()?;
+         // System32 only: never pick up a same-named DLL from the current folder or PATH.
+@@ -135,6 +137,10 @@ mod imp {
+                 LOAD_LIBRARY_SEARCH_SYSTEM32,
+             )
+         } as usize;
+-        (handle != 0).then(|| *cache.entry(key).or_insert(handle))
++        if handle == 0 {
++            return None;
++        }
++        let mut cache = MODULES.lock().unwrap_or_else(|e| e.into_inner());
++        Some(*cache.entry(key).or_insert(handle))
+     }
+ }
+diff --git a/crates/larp-hle/src/modules/gameinput/sdl.rs b/crates/larp-hle/src/modules/gameinput/sdl.rs
+index a271708c..359c7cc6 100644
+--- a/crates/larp-hle/src/modules/gameinput/sdl.rs
++++ b/crates/larp-hle/src/modules/gameinput/sdl.rs
+@@ -25,6 +25,7 @@
+ use std::ffi::{CStr, c_char, c_int, c_void};
+ use std::os::windows::ffi::OsStrExt;
+ use std::path::PathBuf;
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::mpsc::{RecvTimeoutError, SyncSender};
+ use std::sync::{Arc, Mutex};
+ use std::time::{Duration, Instant};
+@@ -43,6 +44,8 @@ use super::{
+ /// a snapshot is at most this much older than SDL's state when a poll
+ /// reads it.
+ const TICK: Duration = Duration::from_millis(1);
++/// How often [`Thread::plug`] enumerates SDL gamepads for hot-plugging.
++const PLUG_INTERVAL: Duration = Duration::from_secs(1);
+ /// How long the hub's start waits for SDL to start before it gives up on it.
+ const START_WAIT: Duration = Duration::from_secs(10);
+ /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
+@@ -223,6 +226,8 @@ struct Shared {
+     /// The motor speeds the title asked for last per slot (low, high) that
+     /// the thread has not sent yet.
+     rumble: Mutex<[Option<(u16, u16)>; PADS]>,
++    /// Set when `rumble` has pending speeds so the tick loop skips locking on idle ticks.
++    rumble_dirty: AtomicBool,
+ }
+ 
+ /// The source: SDL's pads, the keyboard as with XInput.
+@@ -248,7 +253,10 @@ impl Source for Sdl {
+     /// Leaves the speeds for the thread, which owns SDL.
+     fn rumbler(&self) -> Rumbler {
+         let shared = self.shared.clone();
+-        Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some((low, high)))
++        Box::new(move |slot, low, high| {
++            lock(&shared.rumble)[slot] = Some((low, high));
++            shared.rumble_dirty.store(true, Ordering::Release);
++        })
+     }
+ }
+ 
+@@ -258,6 +266,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
+     let shared = Arc::new(Shared {
+         pads: Mutex::new([None; PADS]),
+         rumble: Mutex::new([None; PADS]),
++        rumble_dirty: AtomicBool::new(false),
+     });
+     // Unbuffered: a thread that starts after the wait gave up finds no one
+     // to tell, and stops SDL.
+@@ -396,6 +405,8 @@ struct Thread<'a> {
+     refused: Vec<u32>,
+     /// SDL refused a rumble (said once).
+     rumble_refused: bool,
++    /// When [`Self::plug`] last enumerated SDL gamepads.
++    last_plug: Option<Instant>,
+ }
+ 
+ /// The thread that owns SDL: starts it, tells `ready` how it went, then
+@@ -415,6 +426,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
+         changes: [0; PADS],
+         refused: Vec::new(),
+         rumble_refused: false,
++        last_plug: None,
+     };
+     // The first poll sees the pads there are.
+     thread.tick();
+@@ -433,7 +445,13 @@ impl Thread<'_> {
+         pump();
+         // SAFETY: SDL's call, on its thread.
+         unsafe { (self.api.update_gamepads)() };
+-        self.plug();
++        if self
++            .last_plug
++            .is_none_or(|last| last.elapsed() >= PLUG_INTERVAL)
++        {
++            self.plug();
++            self.last_plug = Some(Instant::now());
++        }
+         self.read();
+         self.rumble();
+     }
+@@ -527,7 +545,13 @@ impl Thread<'_> {
+     /// Sends the speeds the title asked for, and again those held (a request
+     /// for an empty slot is dropped, as XInput's fails); 0, 0 stops.
+     fn rumble(&mut self) {
+-        let asked = std::mem::take(&mut *lock(&self.shared.rumble));
++        let asked = if self.shared.rumble_dirty.load(Ordering::Acquire)
++            && self.shared.rumble_dirty.swap(false, Ordering::AcqRel)
++        {
++            std::mem::take(&mut *lock(&self.shared.rumble))
++        } else {
++            [None; PADS]
++        };
+         for (slot, pad) in self.pads.iter_mut().enumerate() {
+             let Some(pad) = pad else {
+                 continue;
+diff --git a/crates/larp-hle/src/modules/placement.rs b/crates/larp-hle/src/modules/placement.rs
+index a775d202..1603312a 100644
+--- a/crates/larp-hle/src/modules/placement.rs
++++ b/crates/larp-hle/src/modules/placement.rs
+@@ -300,6 +300,14 @@ fn chosen() -> Option<usize> {
+         );
+         return None;
+     }
++    if wanted.count_ones() < 14 {
++        tracing::info!(
++            better = listed(wanted),
++            free = listed(allowed as u64),
++            "thread placement: fewer than 14 better logical CPUs; leaving threads free across all processors"
++        );
++        return None;
++    }
+     tracing::info!(
+         bound = listed(wanted),
+         free = listed(allowed as u64),
+diff --git a/crates/larp-hle/src/modules/storage.rs b/crates/larp-hle/src/modules/storage.rs
+index 5f0c964b..4d29fc6e 100644
+--- a/crates/larp-hle/src/modules/storage.rs
++++ b/crates/larp-hle/src/modules/storage.rs
+@@ -4,7 +4,8 @@
+ //! (`files`).
+ #![allow(clippy::not_unsafe_ptr_arg_deref)]
+ 
+-use std::path::Path;
++use std::path::{Path, PathBuf};
++use std::sync::Mutex;
+ 
+ use super::xasync::{self, AsyncBlock, E_ABORT};
+ use super::xgameruntime::{
+@@ -119,9 +120,105 @@ pub(crate) fn disk_free(dir: &Path) -> u64 {
+     u64::MAX
+ }
+ 
++struct Watch(windows_sys::Win32::Foundation::HANDLE);
++
++// SAFETY: Win32 change-notification handles can be waited on, reset, and
++// closed from any thread; `Watch` is only accessed under `USED_CACHE`.
++unsafe impl Send for Watch {}
++
++impl Watch {
++    fn new(dir: &Path) -> Option<Self> {
++        use std::os::windows::ffi::OsStrExt;
++        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
++        use windows_sys::Win32::Storage::FileSystem::{
++            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
++            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FindFirstChangeNotificationW,
++        };
++        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
++        let filter = FILE_NOTIFY_CHANGE_FILE_NAME
++            | FILE_NOTIFY_CHANGE_DIR_NAME
++            | FILE_NOTIFY_CHANGE_SIZE
++            | FILE_NOTIFY_CHANGE_LAST_WRITE;
++        // SAFETY: NUL-terminated path; `bWatchSubtree = 1` watches the tree.
++        let handle = unsafe { FindFirstChangeNotificationW(wide.as_ptr(), 1, filter) };
++        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
++            return None;
++        }
++        Some(Self(handle))
++    }
++
++    /// Returns `Ok(false)` if unchanged, `Ok(true)` if changed (and re-armed
++    /// before the caller re-walks), or `Err(())` if the watch is broken.
++    fn poll_and_rearm(&self) -> Result<bool, ()> {
++        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
++        use windows_sys::Win32::Storage::FileSystem::FindNextChangeNotification;
++        use windows_sys::Win32::System::Threading::WaitForSingleObject;
++        // SAFETY: `self.0` is a valid change-notification handle.
++        match unsafe { WaitForSingleObject(self.0, 0) } {
++            WAIT_TIMEOUT => Ok(false),
++            WAIT_OBJECT_0 => {
++                // SAFETY: `self.0` is a valid change-notification handle.
++                if unsafe { FindNextChangeNotification(self.0) } != 0 {
++                    Ok(true)
++                } else {
++                    Err(())
++                }
++            }
++            _ => Err(()),
++        }
++    }
++}
++
++impl Drop for Watch {
++    fn drop(&mut self) {
++        // SAFETY: `self.0` was returned by `FindFirstChangeNotificationW`.
++        unsafe {
++            windows_sys::Win32::Storage::FileSystem::FindCloseChangeNotification(self.0);
++        }
++    }
++}
++
++struct UsedCache {
++    dir: PathBuf,
++    used: u64,
++    watch: Watch,
++}
++
++static USED_CACHE: Mutex<Option<UsedCache>> = Mutex::new(None);
++
++fn cached_used_bytes(dir: &Path) -> u64 {
++    if dir.as_os_str().is_empty() {
++        return 0;
++    }
++    let mut cache = USED_CACHE.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some(entry) = cache.as_mut()
++        && entry.dir == dir
++    {
++        match entry.watch.poll_and_rearm() {
++            Ok(false) => return entry.used,
++            Ok(true) => {
++                entry.used = used_bytes(dir);
++                return entry.used;
++            }
++            Err(()) => *cache = None,
++        }
++    }
++    let Some(watch) = Watch::new(dir) else {
++        *cache = None;
++        return used_bytes(dir);
++    };
++    let used = used_bytes(dir);
++    *cache = Some(UsedCache {
++        dir: dir.to_path_buf(),
++        used,
++        watch,
++    });
++    used
++}
++
+ fn space() -> SpaceInfo {
+     let title = runtime::title();
+-    let used = used_bytes(&title.storage);
++    let used = cached_used_bytes(&title.storage);
+     let free = title.storage_bytes.saturating_sub(used);
+     SpaceInfo {
+         // Writable now: the quota's rest, as far as the host disk allows.
+diff --git a/crates/larp-hle/src/modules/theme.rs b/crates/larp-hle/src/modules/theme.rs
+index c7b07390..0250dbc4 100644
+--- a/crates/larp-hle/src/modules/theme.rs
++++ b/crates/larp-hle/src/modules/theme.rs
+@@ -34,12 +34,27 @@ pub(crate) use imp::{apply, apply_for_setting};
+ #[cfg(windows)]
+ mod imp {
+     use super::*;
++    use std::sync::OnceLock;
++    use std::sync::atomic::{AtomicI8, Ordering};
+     use windows_sys::Win32::Foundation::{HWND, LPARAM};
+     use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+     use windows_sys::core::w;
+ 
++    const UNSET: i8 = -1;
++    static MODE: OnceLock<Mode> = OnceLock::new();
++    static LAST_DARK: AtomicI8 = AtomicI8::new(UNSET);
++
++    fn mode() -> Mode {
++        *MODE.get_or_init(|| {
++            let setting = std::env::var("LARP_DARK_TITLE")
++                .or_else(|_| std::env::var("DARNER_DARK_TITLE"))
++                .ok();
++            Mode::parse(setting.as_deref())
++        })
++    }
++
+     fn apps_use_light_theme() -> Option<u32> {
+         let mut value = 0u32;
+         let mut size = 4u32;
+@@ -57,13 +72,19 @@ mod imp {
+         (status == 0).then_some(value)
+     }
+ 
+-    pub(crate) fn apply(hwnd: HWND) {
+-        let setting = std::env::var("LARP_DARK_TITLE")
+-            .or_else(|_| std::env::var("DARNER_DARK_TITLE"))
+-            .ok();
+-        let Some(dark) = wants_dark(Mode::parse(setting.as_deref()), apps_use_light_theme()) else {
++    fn resolve_dark(m: Mode) -> Option<bool> {
++        let light_theme = (m == Mode::Auto).then(apps_use_light_theme).flatten();
++        wants_dark(m, light_theme)
++    }
++
++    fn apply_inner(hwnd: HWND, skip_unchanged: bool) {
++        let Some(dark) = resolve_dark(mode()) else {
+             return;
+         };
++        let state = i8::from(dark);
++        if skip_unchanged && LAST_DARK.load(Ordering::Relaxed) == state {
++            return;
++        }
+         let value = i32::from(dark);
+         let ok = unsafe {
+             let set = |attribute: u32| {
+@@ -74,6 +95,7 @@ mod imp {
+         if !ok {
+             return;
+         }
++        LAST_DARK.store(state, Ordering::Relaxed);
+         unsafe {
+             wm::SetWindowPos(
+                 hwnd,
+@@ -92,8 +114,12 @@ mod imp {
+         tracing::debug!(dark, "title bar theme applied");
+     }
+ 
++    pub(crate) fn apply(hwnd: HWND) {
++        apply_inner(hwnd, false);
++    }
++
+     pub(crate) fn apply_for_setting(hwnd: HWND, lparam: LPARAM) {
+-        if lparam == 0 {
++        if lparam == 0 || mode() == Mode::Off {
+             return;
+         }
+         let ptr = lparam as *const u16;
+@@ -104,7 +130,7 @@ mod imp {
+             }
+             let slice = std::slice::from_raw_parts(ptr, len);
+             if slice.iter().copied().eq("ImmersiveColorSet".encode_utf16()) {
+-                apply(hwnd);
++                apply_inner(hwnd, true);
+             }
+         }
+     }
+diff --git a/crates/larp-hle/src/modules/xgamesave.rs b/crates/larp-hle/src/modules/xgamesave.rs
+index 4f4ada59..e2e77aa8 100644
+--- a/crates/larp-hle/src/modules/xgamesave.rs
++++ b/crates/larp-hle/src/modules/xgamesave.rs
+@@ -19,10 +19,11 @@
+ //! ever needs a sync.
+ #![allow(clippy::not_unsafe_ptr_arg_deref)]
+ 
++use std::collections::VecDeque;
+ use std::ffi::{CString, c_char, c_void};
+ use std::io::Write as _;
+ use std::path::{Path, PathBuf};
+-use std::sync::Mutex;
++use std::sync::{Arc, Condvar, Mutex, Once, RwLock};
+ 
+ use super::xasync::{self, AsyncBlock, E_INVALIDARG};
+ use super::xgameruntime::{
+@@ -69,10 +70,15 @@ const MANIFEST: &str = "manifest";
+ const READABLE: usize = 100;
+ 
+ /// Every save operation, so none sees another's half-made version.
+-static SAVES: Mutex<()> = Mutex::new(());
++/// Readers share access; mutations (commit, delete, migration) are exclusive.
++static SAVES: RwLock<()> = RwLock::new(());
+ 
+-fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
+-    SAVES.lock().unwrap_or_else(|e| e.into_inner())
++fn saves_read() -> std::sync::RwLockReadGuard<'static, ()> {
++    SAVES.read().unwrap_or_else(|e| e.into_inner())
++}
++
++fn saves_write() -> std::sync::RwLockWriteGuard<'static, ()> {
++    SAVES.write().unwrap_or_else(|e| e.into_inner())
+ }
+ 
+ /// `name` as a file name: letters, digits, `-` and `_` stay, every other
+@@ -141,6 +147,8 @@ struct Version {
+     display: String,
+     /// Blob names; blob `i` is the file `i`.
+     blobs: Vec<String>,
++    /// Byte length of each blob, captured while verifying completeness.
++    sizes: Vec<u64>,
+ }
+ 
+ impl Version {
+@@ -149,9 +157,15 @@ impl Version {
+     }
+ 
+     fn sizes(&self) -> Vec<(String, u64)> {
+-        let size = |i| std::fs::metadata(self.blob(i)).map_or(0, |m| m.len());
+-        let blobs = self.blobs.iter().enumerate();
+-        blobs.map(|(i, n)| (n.clone(), size(i))).collect()
++        self.blobs
++            .iter()
++            .zip(&self.sizes)
++            .map(|(n, &s)| (n.clone(), s))
++            .collect()
++    }
++
++    fn total_size(&self) -> u64 {
++        self.sizes.iter().sum()
+     }
+ }
+ 
+@@ -186,9 +200,9 @@ fn version_number(name: &str) -> Option<u64> {
+     digits.parse().ok()
+ }
+ 
+-/// VIctory's recovery rule: establish a readable version before pruning
++/// Victory's recovery rule: establish a readable version before pruning
+ /// any older one. A broken newer directory keeps its number, not its priority.
+-fn current(dir: &Path) -> std::io::Result<Option<Version>> {
++fn current_in(dir: &Path, prune: bool) -> std::io::Result<Option<Version>> {
+     let mut committed = Vec::new();
+     let mut highest = 0;
+     for entry in std::fs::read_dir(dir)? {
+@@ -197,8 +211,10 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
+         let file = file.to_string_lossy();
+         if let Some(n) = version_number(&file) {
+             highest = highest.max(n);
+-            if entry.file_type()?.is_dir() { committed.push(n); }
+-        } else if file.strip_suffix(".new").and_then(version_number).is_some() {
++            if entry.file_type()?.is_dir() {
++                committed.push(n);
++            }
++        } else if prune && file.strip_suffix(".new").and_then(version_number).is_some() {
+             let _ = std::fs::remove_dir_all(entry.path());
+         }
+     }
+@@ -210,35 +226,68 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
+             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+             Err(e) => return Err(e),
+         };
+-        let Some(mut names) = parse_manifest(&manifest) else { continue };
++        let Some(mut names) = parse_manifest(&manifest) else {
++            continue;
++        };
+         let blobs = names.split_off(2);
+-        let Ok([name, display]) = <[String; 2]>::try_from(names) else { continue };
++        let Ok([name, display]) = <[String; 2]>::try_from(names) else {
++            continue;
++        };
+         let expected = container_dir(Path::new(""), &name);
+-        if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
++        if !dir
++            .file_name()
++            .zip(expected.file_name())
++            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
++        {
+             continue;
+         }
+-        let complete = (0..blobs.len()).try_fold(true, |ok, b| -> std::io::Result<bool> {
++        let mut sizes = Vec::with_capacity(blobs.len());
++        let mut complete = true;
++        for b in 0..blobs.len() {
+             match std::fs::metadata(path.join(b.to_string())) {
+-                Ok(m) => Ok(ok && m.is_file()),
+-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+-                Err(e) => Err(e),
++                Ok(m) if m.is_file() => sizes.push(m.len()),
++                Ok(_) => {
++                    complete = false;
++                    break;
++                }
++                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
++                    complete = false;
++                    break;
++                }
++                Err(e) => return Err(e),
++            }
++        }
++        if !complete {
++            continue;
++        }
++        if prune {
++            for old in &committed[i + 1..] {
++                let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+             }
+-        })?;
+-        if !complete { continue; }
+-        for old in &committed[i + 1..] {
+-            let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+         }
+-        return Ok(Some(Version { dir: path, highest, name, display, blobs }));
++        return Ok(Some(Version {
++            dir: path,
++            highest,
++            name,
++            display,
++            blobs,
++            sizes,
++        }));
+     }
+-    if highest == 0 { Ok(None) } else {
+-        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "no complete committed save version"))
++    if highest == 0 {
++        Ok(None)
++    } else {
++        Err(std::io::Error::new(
++            std::io::ErrorKind::InvalidData,
++            "no complete committed save version",
++        ))
+     }
+ }
+ 
+ /// The version of container `name` in `dir`; none for a missing container
+ /// or another name that hashes alike.
+-fn current_named(dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
+-    match current(dir) {
++fn current_named_in(dir: &Path, name: &str, prune: bool) -> std::io::Result<Option<Version>> {
++    match current_in(dir, prune) {
+         Ok(v) => Ok(v.filter(|v| v.name == name)),
+         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+         Err(e) => Err(e),
+@@ -284,29 +333,60 @@ fn commit(
+     Ok(())
+ }
+ 
+-/// The containers under a provider's root, by exact name; containers in
+-/// the old one-file-per-blob layout are converted first.
+-fn containers(root: &Path) -> Vec<(String, PathBuf)> {
+-    let mut out = Vec::new();
++/// Converts old one-file-per-blob containers and cleans `.gone` directories
++/// under `root`, without scanning already-versioned `~` containers or taking
++/// `SAVES` unless cleanup/migration is actually needed.
++fn migrate_root(root: &Path) {
++    let Ok(entries) = std::fs::read_dir(root) else {
++        return;
++    };
++    let mut needs_cleanup = false;
++    for entry in entries.flatten() {
++        let file = entry.file_name();
++        let file = file.to_string_lossy();
++        if (file.ends_with(".gone") || (!file.contains('~') && decode(&file).is_some()))
++            && entry.file_type().is_ok_and(|t| t.is_dir())
++        {
++            needs_cleanup = true;
++            break;
++        }
++    }
++    if !needs_cleanup {
++        return;
++    }
++    let _saves = saves_write();
+     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+-        let path = entry.path();
+-        let file = entry.file_name().to_string_lossy().into_owned();
+-        if !path.is_dir() {
++        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+             continue;
+         }
++        let path = entry.path();
++        let file = entry.file_name().to_string_lossy().into_owned();
+         if file.ends_with(".gone") {
+             let _ = std::fs::remove_dir_all(&path);
+-        } else if file.contains('~') {
+-            if let Ok(Some(v)) = current(&path) {
+-                out.push((v.name, path));
+-            }
+-        } else if let Some(name) = decode(&file)
+-            && let Some(dir) = migrate(root, &name, &path)
++        } else if !file.contains('~')
++            && let Some(name) = decode(&file)
+         {
+-            out.push((name, dir));
++            let _ = migrate(root, &name, &path);
+         }
+     }
+-    out.sort();
++}
++
++/// The active container versions under a provider's root, sorted by name.
++fn container_versions(root: &Path) -> Vec<Version> {
++    let mut out = Vec::new();
++    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
++        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
++            continue;
++        }
++        let path = entry.path();
++        let file = entry.file_name().to_string_lossy().into_owned();
++        if file.contains('~')
++            && let Ok(Some(v)) = current_in(&path, false)
++        {
++            out.push(v);
++        }
++    }
++    out.sort_by(|a, b| a.name.cmp(&b.name));
+     out
+ }
+ 
+@@ -314,7 +394,7 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
+ /// a `.display` file) into a committed version, then removes it.
+ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
+     let dir = container_dir(root, name);
+-    let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
++    let done = current_named_in(&dir, name, true).ok()?.is_some(); // a crash after the commit
+     if !done {
+         // Every blob is read or nothing is moved: a blob left out here would
+         // be deleted with the old folder below, now or at a later open. What
+@@ -360,12 +440,39 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
+     Some(dir)
+ }
+ 
+-fn used_bytes(root: &Path) -> u64 {
+-    containers(root)
+-        .iter()
+-        .filter_map(|(name, dir)| current_named(dir, name).ok().flatten())
+-        .map(|v| v.sizes().iter().map(|(_, size)| size).sum::<u64>())
+-        .sum()
++fn used_bytes_except(
++    root: &Path,
++    skip_dir_name: Option<&std::ffi::OsStr>,
++    prune: bool,
++) -> u64 {
++    let mut total = 0u64;
++    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
++        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
++            continue;
++        }
++        let name = entry.file_name();
++        if skip_dir_name.is_some_and(|s| s == name.as_os_str()) {
++            continue;
++        }
++        let path = entry.path();
++        let file = name.to_string_lossy();
++        if file.ends_with(".gone") {
++            if prune {
++                let _ = std::fs::remove_dir_all(&path);
++            }
++        } else if file.contains('~') {
++            if let Ok(Some(v)) = current_in(&path, prune) {
++                total += v.total_size();
++            }
++        } else if prune
++            && let Some(decoded) = decode(&file)
++            && let Some(dir) = migrate(root, &decoded, &path)
++            && let Ok(Some(v)) = current_named_in(&dir, &decoded, true)
++        {
++            total += v.total_size();
++        }
++    }
++    total
+ }
+ 
+ struct Provider {
+@@ -376,6 +483,10 @@ struct Container {
+     dir: PathBuf,
+ }
+ struct Update {
++    inner: Arc<UpdateData>,
++}
++#[derive(Clone)]
++struct UpdateData {
+     name: String,
+     dir: PathBuf,
+     display: Option<String>,
+@@ -409,16 +520,10 @@ impl Provider {
+             .join(format!("{:016X}", xuser::XUID))
+             .join(file_name(config));
+         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
+-        let _saves = saves_lock();
+-        containers(&root); // converts old containers now
++        migrate_root(&root); // converts old containers if any exist
+         Ok(Provider { root })
+     }
+ 
+-    fn remaining(&self) -> u64 {
+-        let _saves = saves_lock();
+-        remaining(&self.root)
+-    }
+-
+     fn container(&self, name: &str) -> Container {
+         Container {
+             name: name.to_owned(),
+@@ -429,8 +534,12 @@ impl Provider {
+ 
+ /// Quota left under a provider's root, or less if the host disk is fuller.
+ fn remaining(root: &Path) -> u64 {
++    let used = {
++        let _saves = saves_read();
++        used_bytes_except(root, None, false)
++    };
+     QUOTA
+-        .saturating_sub(used_bytes(root))
++        .saturating_sub(used)
+         .min(storage::disk_free(root))
+ }
+ 
+@@ -458,11 +567,26 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
+     }
+ }
+ 
+-impl Update {
++impl UpdateData {
+     /// Applies the update as one new version of the container.
+     fn submit(&self) -> HRESULT {
+-        let _saves = saves_lock();
+-        let current = match current(&self.dir) {
++        // Check `MAX_UPDATE` before acquiring `SAVES`: `Source::Kept`
++        // contributes 0 bytes, so `written` depends only on `self.changes`.
++        let written_max_check = {
++            let mut pending: Vec<(&str, usize)> = Vec::new();
++            for (name, data) in &self.changes {
++                pending.retain(|(n, _)| n != name);
++                if let Some(data) = data {
++                    pending.push((name, data.len()));
++                }
++            }
++            pending.iter().map(|(_, len)| *len).sum::<usize>()
++        };
++        if written_max_check > MAX_UPDATE {
++            return UPDATE_TOO_BIG;
++        }
++        let _saves = saves_write();
++        let current = match current_in(&self.dir, true) {
+             Ok(v) => v,
+             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+             Err(e) => return io_error(&self.dir, &e),
+@@ -471,7 +595,7 @@ impl Update {
+             // Another container's name hashes alike: never mix the two.
+             return NO_ACCESS;
+         }
+-        // The blobs after the update: name → new data or the kept file.
++        // The blobs after the update: name -> new data or the kept file.
+         let mut blobs: Vec<(&str, Source<'_>)> = current
+             .iter()
+             .flat_map(|v| {
+@@ -493,22 +617,31 @@ impl Update {
+                 Source::Kept(_) => 0,
+             })
+             .sum();
+-        if written > MAX_UPDATE {
+-            return UPDATE_TOO_BIG;
+-        }
+         let replaced: u64 = current.as_ref().map_or(0, |v| {
+-            let sizes = v.sizes();
+-            let changed = sizes.iter().filter(|(n, _)| self.changes.iter().any(|(c, _)| c == n));
+-            changed.map(|(_, size)| size).sum()
++            v.blobs
++                .iter()
++                .zip(&v.sizes)
++                .filter(|(n, _)| self.changes.iter().any(|(c, _)| c == *n))
++                .map(|(_, size)| *size)
++                .sum()
+         });
+         let root = self.dir.parent().unwrap_or(&self.dir);
+         let free = storage::disk_free(root);
+-        if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
+-            return hr;
++        if (written as u64) > free {
++            return OUT_OF_LOCAL_STORAGE;
++        }
++        if (written as u64) > replaced {
++            let current_used = current.as_ref().map_or(0, Version::total_size);
++            let total_used = current_used + used_bytes_except(root, self.dir.file_name(), true);
++            if let Some(hr) = no_room(written as u64, replaced, total_used, free) {
++                return hr;
++            }
+         }
+         let display = self.display.as_deref();
+         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
+-        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else { return NO_ACCESS };
++        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else {
++            return NO_ACCESS;
++        };
+         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
+             return io_error(&self.dir, &e);
+         }
+@@ -535,7 +668,7 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
+     std::fs::create_dir(dir.join("v09")).unwrap();
+     let c = Container { dir: dir.clone(), name: "test".into() };
+     assert_eq!(read(&c, None).unwrap()[0].1, b"last good");
+-    let update = Update { dir: dir.clone(), name: "test".into(), display: None,
++    let update = UpdateData { dir: dir.clone(), name: "test".into(), display: None,
+         changes: vec![("checkpoint".into(), Some(b"next".to_vec()))] };
+     assert_eq!(update.submit(), S_OK);
+     assert!(dir.join("v5/manifest").is_file());
+@@ -565,7 +698,8 @@ fn a_blob_that_cannot_be_read_is_not_lost_when_the_old_layout_is_moved() {
+         let _held = held.unwrap();
+         let _ = migrate(&root, "slot", &old);
+     }
+-    let found = containers(&root);
++    migrate_root(&root);
++    let found = container_versions(&root);
+     let c = Container { dir: container_dir(&root, "slot"), name: "slot".into() };
+     let blobs = read(&c, None);
+     let _ = std::fs::remove_dir_all(&root);
+@@ -573,14 +707,14 @@ fn a_blob_that_cannot_be_read_is_not_lost_when_the_old_layout_is_moved() {
+     let names: Vec<&str> = blobs.iter().map(|(n, _)| n.as_str()).collect();
+     assert_eq!(names, ["a", "b"]);
+     assert_eq!(blobs[1].1, b"second");
+-    assert_eq!(found.len(), 1, "{found:?}");
++    assert_eq!(found.len(), 1);
+ }
+ 
+ /// Deletes a container: renamed away (one step), then removed.
+ fn delete(root: &Path, name: &str) -> HRESULT {
+-    let _saves = saves_lock();
++    let _saves = saves_write();
+     let dir = container_dir(root, name);
+-    match current_named(&dir, name) {
++    match current_named_in(&dir, name, true) {
+         Ok(Some(_)) => {}
+         Ok(None) => return S_OK,
+         Err(e) => return io_error(&dir, &e),
+@@ -596,8 +730,8 @@ fn delete(root: &Path, name: &str) -> HRESULT {
+ 
+ /// Reads the named blobs (all of them for `None`) of a container.
+ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
+-    let _saves = saves_lock();
+-    let version = current_named(&c.dir, &c.name)
++    let _saves = saves_read();
++    let version = current_named_in(&c.dir, &c.name, false)
+         .map_err(|e| io_error(&c.dir, &e))?
+         .ok_or(BLOB_NOT_FOUND)?;
+     let names = names.unwrap_or_else(|| version.blobs.clone());
+@@ -662,28 +796,27 @@ pub struct BlobInfo {
+     pub size: u32,
+ }
+ 
+-/// Calls `callback` with the information of each container that passes
+-/// `keep` until it returns false; never under our lock (it may call us).
+-fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callback: ContainerCallback) {
+-    let infos: Vec<(CString, CString, u32, u64, i64)> = {
+-        let _saves = saves_lock();
+-        containers(root)
+-            .into_iter()
+-            .filter(|(name, _)| keep(name))
+-            .filter_map(|(name, dir)| current_named(&dir, &name).ok().flatten())
+-            .map(|v| {
+-                let modified = std::fs::metadata(v.dir.join(MANIFEST))
+-                    .and_then(|m| m.modified())
+-                    .ok()
+-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+-                    .map_or(0, |d| d.as_secs() as i64);
+-                let size = v.sizes().iter().map(|(_, s)| s).sum();
+-                let count = v.blobs.len() as u32;
+-                (cstring(&v.name), cstring(&v.display), count, size, modified)
+-            })
+-            .collect()
+-    };
+-    for (name, display, blob_count, total_size, last_modified) in &infos {
++fn container_entry(v: &Version) -> (CString, CString, u32, u64, i64) {
++    let modified = std::fs::metadata(v.dir.join(MANIFEST))
++        .and_then(|m| m.modified())
++        .ok()
++        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
++        .map_or(0, |d| d.as_secs() as i64);
++    (
++        cstring(&v.name),
++        cstring(&v.display),
++        v.blobs.len() as u32,
++        v.total_size(),
++        modified,
++    )
++}
++
++fn invoke_container_callbacks(
++    infos: &[(CString, CString, u32, u64, i64)],
++    context: *mut c_void,
++    callback: ContainerCallback,
++) {
++    for (name, display, blob_count, total_size, last_modified) in infos {
+         let info = ContainerInfo {
+             name: name.as_ptr(),
+             display_name: display.as_ptr(),
+@@ -698,10 +831,141 @@ fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callba
+     }
+ }
+ 
++/// Calls `callback` with the information of each container under `root`
++/// until it returns false; never under our lock (it may call us).
++fn report(root: &Path, context: *mut c_void, callback: ContainerCallback) {
++    let infos: Vec<(CString, CString, u32, u64, i64)> = {
++        let _saves = saves_read();
++        container_versions(root)
++            .iter()
++            .map(container_entry)
++            .collect()
++    };
++    invoke_container_callbacks(&infos, context, callback);
++}
++
+ fn cstring(s: &str) -> CString {
+     CString::new(s.replace('\0', "")).unwrap_or_default()
+ }
+ 
++struct SaveWorker {
++    queue: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
++    ready: Condvar,
++    started: Once,
++}
++
++static WORKER: SaveWorker = SaveWorker {
++    queue: Mutex::new(VecDeque::new()),
++    ready: Condvar::new(),
++    started: Once::new(),
++};
++
++fn enqueue_work(job: impl FnOnce() + Send + 'static) {
++    WORKER.started.call_once(|| {
++        std::thread::spawn(|| {
++            larp_tracy::thread_name("xgamesave: worker");
++            super::placement::title_thread();
++            loop {
++                let job = {
++                    let mut q = WORKER.queue.lock().unwrap_or_else(|e| e.into_inner());
++                    while q.is_empty() {
++                        q = WORKER.ready.wait(q).unwrap_or_else(|e| e.into_inner());
++                    }
++                    q.pop_front()
++                };
++                if let Some(job) = job {
++                    job();
++                }
++            }
++        });
++    });
++    WORKER
++        .queue
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .push_back(Box::new(job));
++    WORKER.ready.notify_one();
++}
++
++struct AsyncCall {
++    work: Mutex<Option<Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>>>,
++    result: Mutex<Vec<u8>>,
++}
++
++fn run_async(
++    block: *mut AsyncBlock,
++    identity: *const c_void,
++    work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
++) -> HRESULT {
++    const OP_BEGIN: u32 = 0;
++    const OP_GET_RESULT: u32 = 2;
++    const OP_CLEANUP: u32 = 4;
++
++    extern "system" fn provider(op: u32, data: *const xasync::ProviderData) -> HRESULT {
++        // SAFETY: the runtime passes valid provider data; `context` is an
++        // `Arc<AsyncCall>` until `OP_CLEANUP` drops it.
++        let data = unsafe { &*data };
++        let raw = data.context.cast::<AsyncCall>();
++        match op {
++            OP_CLEANUP => {
++                // SAFETY: balances the `Arc::into_raw` passed to `XAsyncBegin`.
++                drop(unsafe { Arc::from_raw(raw) });
++            }
++            OP_BEGIN => {
++                // SAFETY: valid until `OP_CLEANUP`; take a second `Arc` for the worker.
++                let call = unsafe {
++                    Arc::increment_strong_count(raw);
++                    Arc::from_raw(raw)
++                };
++                let work = call.work.lock().unwrap_or_else(|e| e.into_inner()).take();
++                let block = data.block as usize;
++                enqueue_work(move || {
++                    let res = work.map_or(Err(xasync::E_ABORT), |w| w());
++                    let (hr, len) = match &res {
++                        Ok(bytes) => (S_OK, bytes.len()),
++                        Err(hr) => (*hr, 0),
++                    };
++                    if let Ok(bytes) = res {
++                        *call.result.lock().unwrap_or_else(|e| e.into_inner()) = bytes;
++                    }
++                    xasync::XAsyncComplete(block as *mut AsyncBlock, hr, len);
++                });
++            }
++            OP_GET_RESULT => {
++                // SAFETY: valid until `OP_CLEANUP`; `XAsyncGetResult` verified buffer size.
++                let call = unsafe { &*raw };
++                let bytes = call.result.lock().unwrap_or_else(|e| e.into_inner());
++                unsafe {
++                    data.buffer
++                        .cast::<u8>()
++                        .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
++                }
++            }
++            _ => {}
++        }
++        S_OK
++    }
++
++    let call = Arc::new(AsyncCall {
++        work: Mutex::new(Some(Box::new(work))),
++        result: Mutex::new(Vec::new()),
++    });
++    let raw = Arc::into_raw(call);
++    let hr = xasync::XAsyncBegin(
++        block,
++        raw.cast_mut().cast(),
++        identity,
++        std::ptr::null(),
++        Some(provider),
++    );
++    if hr < 0 {
++        // Refused before the call existed, so `OP_CLEANUP` will not run.
++        // SAFETY: balances `Arc::into_raw` above.
++        drop(unsafe { Arc::from_raw(raw) });
++    }
++    hr
++}
++
+ static INIT: u8 = 0;
+ static QUOTA_CALL: u8 = 0;
+ static DELETE: u8 = 0;
+@@ -716,12 +980,13 @@ extern "system" fn initialize_async(
+     block: *mut AsyncBlock,
+ ) -> HRESULT {
+     let saves = runtime::title().saves();
+-    let result = if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+-        Err(NO_ACCESS)
+-    } else {
+-        Provider::open(&saves, text(config).as_deref()).map(|p| xasync::bytes(give(p)))
+-    };
+-    xasync::finished_with(block, (&raw const INIT).cast(), result)
++    if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
++        return xasync::finished_with(block, (&raw const INIT).cast(), Err(NO_ACCESS));
++    }
++    let config = text(config);
++    run_async(block, (&raw const INIT).cast(), move || {
++        Provider::open(&saves, config.as_deref()).map(|p| xasync::bytes(give(p)))
++    })
+ }
+ extern "system" fn initialize_result(
+     _: This,
+@@ -739,10 +1004,13 @@ extern "system" fn quota_async(
+     provider: *const Provider,
+     block: *mut AsyncBlock,
+ ) -> HRESULT {
+-    let result = get(provider)
+-        .ok_or(E_INVALIDARG)
+-        .map(|p| xasync::bytes(p.remaining() as i64));
+-    xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), result)
++    let Some(p) = get(provider) else {
++        return xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), Err(E_INVALIDARG));
++    };
++    let root = p.root.clone();
++    run_async(block, (&raw const QUOTA_CALL).cast(), move || {
++        Ok(xasync::bytes(remaining(&root) as i64))
++    })
+ }
+ extern "system" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) -> HRESULT {
+     xasync::result(block, (&raw const QUOTA_CALL).cast(), out)
+@@ -754,12 +1022,19 @@ extern "system" fn delete_async(
+     name: *const c_char,
+     block: *mut AsyncBlock,
+ ) -> HRESULT {
+-    let hr = match (get(provider), text(name)) {
+-        (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
+-        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
+-        _ => E_INVALIDARG,
+-    };
+-    xasync::finished(block, (&raw const DELETE).cast(), hr)
++    match (get(provider), text(name)) {
++        (Some(p), Some(name)) if valid_container(&name) => {
++            let root = p.root.clone();
++            run_async(block, (&raw const DELETE).cast(), move || {
++                let hr = delete(&root, &name);
++                if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
++            })
++        }
++        (Some(_), Some(_)) => {
++            xasync::finished(block, (&raw const DELETE).cast(), INVALID_CONTAINER_NAME)
++        }
++        _ => xasync::finished(block, (&raw const DELETE).cast(), E_INVALIDARG),
++    }
+ }
+ extern "system" fn delete_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+     let none = std::ptr::null_mut();
+@@ -781,7 +1056,17 @@ extern "system" fn container_info(
+     if !valid_container(&name) {
+         return INVALID_CONTAINER_NAME;
+     }
+-    report(&p.root, |n| n == name, context, callback);
++    let dir = container_dir(&p.root, &name);
++    let info = {
++        let _saves = saves_read();
++        current_named_in(&dir, &name, false)
++            .ok()
++            .flatten()
++            .map(|v| container_entry(&v))
++    };
++    if let Some(entry) = info {
++        invoke_container_callbacks(&[entry], context, callback);
++    }
+     S_OK
+ }
+ 
+@@ -794,7 +1079,7 @@ extern "system" fn enumerate_containers(
+     let (Some(p), Some(callback)) = (get(provider), callback) else {
+         return E_INVALIDARG;
+     };
+-    report(&p.root, |_| true, context, callback);
++    report(&p.root, context, callback);
+     S_OK
+ }
+ 
+@@ -829,8 +1114,8 @@ extern "system" fn enumerate_blobs(
+     };
+     let prefix = text(prefix).unwrap_or_default();
+     let blobs = {
+-        let _saves = saves_lock();
+-        let version = current_named(&c.dir, &c.name).ok().flatten();
++        let _saves = saves_read();
++        let version = current_named_in(&c.dir, &c.name, false).ok().flatten();
+         version.map(|v| v.sizes()).unwrap_or_default()
+     };
+     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
+@@ -881,11 +1166,17 @@ extern "system" fn read_async(
+     count: u32,
+     block: *mut AsyncBlock,
+ ) -> HRESULT {
+-    let result = match get(container) {
+-        Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
+-        None => Err(E_INVALIDARG),
++    let Some(c) = get(container) else {
++        return xasync::finished_with(block, (&raw const READ).cast(), Err(E_INVALIDARG));
++    };
++    let container = Container {
++        name: c.name.clone(),
++        dir: c.dir.clone(),
+     };
+-    xasync::finished_with(block, (&raw const READ).cast(), result)
++    let wanted = names(blob_names, count);
++    run_async(block, (&raw const READ).cast(), move || {
++        read(&container, wanted).map(|blobs| layout(&blobs, 0))
++    })
+ }
+ extern "system" fn read_result(
+     _: This,
+@@ -935,10 +1226,12 @@ extern "system" fn create_update(
+     put(
+         out,
+         give(Update {
+-            name: c.name.clone(),
+-            dir: c.dir.clone(),
+-            display: text(display),
+-            changes: Vec::new(),
++            inner: Arc::new(UpdateData {
++                name: c.name.clone(),
++                dir: c.dir.clone(),
++                display: text(display),
++                changes: Vec::new(),
++            }),
+         }),
+     )
+ }
+@@ -969,7 +1262,7 @@ extern "system" fn write_blob(
+         // SAFETY: the title passes `size` bytes.
+         unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
+     };
+-    update.changes.push((name, Some(data)));
++    Arc::make_mut(&mut update.inner).changes.push((name, Some(data)));
+     S_OK
+ }
+ 
+@@ -977,7 +1270,7 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
+     // SAFETY: as in `write_blob`.
+     match (unsafe { update.as_mut() }, text(name)) {
+         (Some(update), Some(name)) if !name.is_empty() => {
+-            update.changes.push((name, None));
++            Arc::make_mut(&mut update.inner).changes.push((name, None));
+             S_OK
+         }
+         _ => E_INVALIDARG,
+@@ -985,8 +1278,14 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
+ }
+ 
+ extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
+-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
+-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
++    let Some(update) = get(update) else {
++        return xasync::finished(block, (&raw const SUBMIT).cast(), E_INVALIDARG);
++    };
++    let inner = update.inner.clone();
++    run_async(block, (&raw const SUBMIT).cast(), move || {
++        let hr = inner.submit();
++        if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
++    })
+ }
+ extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+     let none = std::ptr::null_mut();
+diff --git a/crates/larp-hle/src/modules/xmem.rs b/crates/larp-hle/src/modules/xmem.rs
+index 0205e512..0675a95f 100644
+--- a/crates/larp-hle/src/modules/xmem.rs
++++ b/crates/larp-hle/src/modules/xmem.rs
+@@ -20,8 +20,8 @@ use windows_sys::Win32::System::Memory::{
+     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
+     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
+-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
+-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
++    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_RESERVE,
++    UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+ };
+ use windows_sys::Win32::System::ProcessStatus::{
+     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
+@@ -762,10 +762,9 @@ pub fn alias_pool_pages(count: usize) {
+         //   view of physical pages (a reserved page of a mapped view made
+         //   by another library in the process is committed as well, and
+         //   warned of below as the pool's: the address it names tells);
+-        // - a section committed whole has no reserved page;
+-        // - a section made reserved because it could not be committed whole
+-        //   has every page of a view committed (`commit`) before the change
+-        //   that maps it ends, or the view is taken away again;
++        // - a non-alias section has every page of a view committed (`commit`)
++        //   before the change that maps it ends, or the view is taken away
++        //   again;
+         // - during a change, a fault inside it is waited out by
+         //   `larp_gpu::title_memory_remapping`'s handler, which is registered
+         //   after this one (at the first change; this one before the title
+@@ -811,24 +810,29 @@ pub fn alias_pool_pages(count: usize) {
+ 
+ 
+ /// Which places of a section (64 KiB each, in order) hold a page, a bit
+-/// each, and where the search for a free one starts.
++/// each, how many views map each place, and where the search for a free
++/// one starts.
+ #[derive(Default)]
+ struct Places {
+     taken: Vec<u64>,
++    mapped: Vec<u32>,
+     next: usize,
+ }
+ 
+ impl Section {
+     /// Takes a place for a page: `wanted` if it is in the section and
+-    /// free, else the first free one. There is one for every page of the
+-    /// allocation, and none is given back.
++    /// free, else the first free one. Freed places are returned by
++    /// [`Self::give`] once no view maps them.
+     fn take(&self, wanted: Option<usize>) -> usize {
+         let n = self.2 / PAGE;
+         let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
+         if places.taken.is_empty() {
+             places.taken = vec![0; n.div_ceil(64)];
+         }
+-        let free = |places: &Places, i: usize| places.taken[i / 64] >> (i % 64) & 1 == 0;
++        let free = |places: &Places, i: usize| {
++            places.taken[i / 64] >> (i % 64) & 1 == 0
++                && places.mapped.get(i).copied().unwrap_or(0) == 0
++        };
+         let at = match wanted.filter(|&i| i < n && free(&places, i)) {
+             Some(i) => i,
+             None => {
+@@ -841,6 +845,45 @@ impl Section {
+         places.taken[at / 64] |= 1 << (at % 64);
+         at
+     }
++
++    /// Returns a freed page's place bit in [`Places::taken`] for reuse.
++    /// If a view still maps it, [`Self::view_removed`] rewinds `next` when
++    /// the last view is unmapped.
++    fn give(&self, at: usize) {
++        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(word) = places.taken.get_mut(at / 64) {
++            *word &= !(1 << (at % 64));
++            if places.mapped.get(at).copied().unwrap_or(0) == 0 {
++                places.next = places.next.min(at);
++            }
++        }
++    }
++
++    /// Notes that a view now maps `count` slices starting at `start`.
++    fn view_added(&self, start: usize, count: usize) {
++        let n = self.2 / PAGE;
++        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
++        if places.mapped.is_empty() {
++            places.mapped = vec![0; n];
++        }
++        for i in start..start.saturating_add(count).min(n) {
++            places.mapped[i] += 1;
++        }
++    }
++
++    /// Notes that a view over `count` slices starting at `start` was removed,
++    /// rewinding `next` for any already-freed slice whose last view went away.
++    fn view_removed(&self, start: usize, count: usize) {
++        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
++        for i in start..start.saturating_add(count).min(places.mapped.len()) {
++            places.mapped[i] = places.mapped[i].saturating_sub(1);
++            if places.mapped[i] == 0
++                && places.taken.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 0)
++            {
++                places.next = places.next.min(i);
++            }
++        }
++    }
+ }
+ 
+ // SAFETY: a section handle may be used from any thread.
+@@ -1017,37 +1060,21 @@ pub extern "system" fn XMemAllocatePhysicalPages(
+     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
+         return 0;
+     };
+-    // A pagefile-backed section of `size` bytes, committed whole. Under
+-    // Wine it is a sparse file, free until touched; on Windows it is
+-    // charged to the commit limit at once, and the title asks for 6.1 GiB
+-    // at a time, which a busy host may not have (errors 1450, 1455): then a
+-    // reserved section, its pages committed when first mapped or written
+-    // (`commit`).
+-    let make = |kind| {
+-        // SAFETY: plain section creation.
+-        unsafe {
+-            CreateFileMappingW(
+-                INVALID_HANDLE_VALUE,
+-                std::ptr::null(),
+-                PAGE_READWRITE | kind,
+-                (size as u64 >> 32) as u32,
+-                size as u32,
+-                std::ptr::null(),
+-            )
+-        }
++    // A pagefile-backed section of `size` bytes, reserved upfront and
++    // committed as views are mapped (`commit`), or on first touch for the
++    // alias pool (`alias_pool_pages`), avoiding charging multi-GiB
++    // allocations against the host commit limit upfront.
++    // SAFETY: plain section creation.
++    let handle = unsafe {
++        CreateFileMappingW(
++            INVALID_HANDLE_VALUE,
++            std::ptr::null(),
++            PAGE_READWRITE | SEC_RESERVE,
++            (size as u64 >> 32) as u32,
++            size as u32,
++            std::ptr::null(),
++        )
+     };
+-    let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
+-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
+-    let whole = !pool && !handle.is_null();
+-    if !whole && !pool {
+-        let error = std::io::Error::last_os_error();
+-        tracing::warn!(
+-            n,
+-            %error,
+-            "physical pages: a section could not be committed whole, made reserved with its pages committed as they are mapped"
+-        );
+-        handle = make(SEC_RESERVE);
+-    }
+     if handle.is_null() {
+         let error = std::io::Error::last_os_error();
+         tracing::warn!(n, %error, "XMemAllocatePhysicalPages: failed");
+@@ -1060,8 +1087,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
+         flags = format_args!("{flags:#x}"),
+         "XMemAllocatePhysicalPages: allocated"
+     );
+-    // Every page of a section committed whole is committed.
+-    let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
++    let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
++    let committed = (0..n.div_ceil(64))
++        .map(|_| std::sync::atomic::AtomicU64::new(0))
++        .collect();
+     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+     PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
+     let mut physical = physical();
+@@ -1089,8 +1118,11 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
+     let mut physical = physical();
+     for i in 0..n {
+         // SAFETY: the title passes `n` page numbers.
+-        if physical.pages.remove(&unsafe { *pages.add(i) }).is_some() {
++        if let Some(page) = physical.pages.remove(&unsafe { *pages.add(i) }) {
+             PHYSICAL_BYTES.fetch_sub(PAGE, Ordering::Relaxed);
++            if let Some(place) = page.place {
++                page.section.give(place);
++            }
+         }
+     }
+     1
+@@ -1106,42 +1138,66 @@ pub extern "system" fn XMemMapPhysicalPages(
+     let base = address as usize;
+     #[cfg(feature = "diagnostics")]
+     count_change(n, !pages.is_null());
+-    let mut physical = physical();
+     // Pages already shown where the title maps them are left as they are.
+     // Each change of mapping takes whole views away and maps them again,
+     // and under Wine each of those holds the lock over the process's memory
+     // map across wineserver requests, which every write-watch asking and
+     // protection change of ours waits for. Pages that stay where they are
+     // show the same bytes: nothing is told to the GPU side either.
+-    if !pages.is_null() && n > 0 {
+-        // SAFETY: the title passes `n` page numbers.
+-        let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
+-        if shown_already(&physical, base, wanted) {
+-            larp_gpu::mapping_note(3, n as u64);
+-            return address;
+-        }
+-    }
++    //
+     // Until the pages are mapped again: `unmap` takes whole views away and
+     // maps what stays of them again, and a mapped view is a reservation
+     // until it is committed. A read of title memory in place must not fall
+     // into that gap (`larp_gpu::title_memory_remapping`); reads of other
+     // bytes go on.
+     //
+-    // The table is held across that wait, so a change that waits for a
+-    // reader in place stops every other mapping call (and `mapped_pages`
+-    // gives nothing) until the read ends. What that costs is the log's
+-    // "ms of them waiting for reads in place" on the line of changes of
+-    // title memory's mapping. No exception handler needs the table
+-    // (`alias_pool_pages`), so a fault never waits on it. When
+-    // that figure is no longer zero, the steps that lift it: under the table,
+-    // compute the range and whether it is shown already; let the table go;
+-    // wait for the readers holding nothing; take the table again and compute
+-    // the range again; go on if it lies inside the range waited for, else
+-    // wait again over the union of the two. The lock order is then the
+-    // spans' wait before the table, never the table and then the wait.
+-    let (from, to) = reach(&physical, base, n * PAGE);
+-    let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
+-    let _changing = larp_gpu::title_memory_remapping(from, to - from);
++    // The table is released across that wait so other mapping calls and
++    // `mapped_pages` do not stall behind a reader in place: compute the
++    // range and whether it is shown already under the table, drop it, wait
++    // for readers holding nothing, re-acquire the table and recompute the
++    // range, and proceed once it lies inside the range waited for (else
++    // retry over the union). The lock order is always the spans' wait
++    // before the table, never the table and then the wait.
++    let range = |physical: &Physical| {
++        let (from, to) = reach(physical, base, n * PAGE);
++        if pages.is_null() { (from, to) } else { joins(physical, from, to) }
++    };
++    let _changing;
++    let mut physical = {
++        let lock = physical();
++        if !pages.is_null() && n > 0 {
++            // SAFETY: the title passes `n` page numbers.
++            let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
++            if shown_already(&lock, base, wanted) {
++                larp_gpu::mapping_note(3, n as u64);
++                return address;
++            }
++        }
++        let (mut from, mut to) = range(&lock);
++        drop(lock);
++        loop {
++            let changing = larp_gpu::title_memory_remapping(from, to - from);
++            let lock = physical();
++            if !pages.is_null() && n > 0 {
++                // SAFETY: the title passes `n` page numbers.
++                let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
++                if shown_already(&lock, base, wanted) {
++                    drop(lock);
++                    drop(changing);
++                    larp_gpu::mapping_note(3, n as u64);
++                    return address;
++                }
++            }
++            let (new_from, new_to) = range(&lock);
++            if new_from >= from && new_to <= to {
++                _changing = changing;
++                break lock;
++            }
++            (from, to) = (from.min(new_from), to.max(new_to));
++            drop(lock);
++            drop(changing);
++        }
++    };
+     unmap(&mut physical, base, n * PAGE);
+     if pages.is_null() {
+         return address;
+@@ -1425,9 +1481,10 @@ fn joins(physical: &Physical, from: usize, to: usize) -> (usize, usize) {
+ /// told so (`larp_gpu::title_memory_view_again`: as for what stays of a
+ /// view `unmap` cuts).
+ fn lift(physical: &mut Physical, at: usize) {
+-    let Some((size, _)) = physical.views.remove(&at) else {
++    let Some((size, slice)) = physical.views.remove(&at) else {
+         return;
+     };
++    slice.section.view_removed(slice.index, size / PAGE);
+     larp_gpu::title_memory_view_again(at, size);
+     // SAFETY: a view we mapped; it becomes a placeholder again.
+     let unmapped = larp_gpu::mapping_call(true, || unsafe {
+@@ -1585,7 +1642,10 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
+     // What the range shows now: what the GPU side reads in place, and the
+     // addresses that show the same bytes (`larp_gpu` `titleviews`).
+     larp_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
+-    physical.views.insert(base, (len, slice));
++    slice.section.view_added(slice.index, len / PAGE);
++    if let Some((old_len, old_slice)) = physical.views.insert(base, (len, slice)) {
++        old_slice.section.view_removed(old_slice.index, old_len / PAGE);
++    }
+     larp_gpu::title_memory_view_call(true, len / PAGE, physical.views.len());
+     true
+ }
+@@ -1698,6 +1758,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
+         let Some((size, slice)) = physical.views.remove(&at) else {
+             continue;
+         };
++        slice.section.view_removed(slice.index, size / PAGE);
+         // The part that goes shows nothing from here on; the rest is mapped
+         // again below at the same addresses and shows what it showed: the
+         // GPU side gives up its guards there (the new views are read-write)
+diff --git a/crates/larp-hle/src/settings/extra.rs b/crates/larp-hle/src/settings/extra.rs
+index 52dca942..a201f3d8 100644
+--- a/crates/larp-hle/src/settings/extra.rs
++++ b/crates/larp-hle/src/settings/extra.rs
+@@ -7,7 +7,7 @@
+ //! Administrator).
+ 
+ use std::path::PathBuf;
+-use std::sync::Mutex;
++use std::sync::{Mutex, OnceLock};
+ 
+ use super::State;
+ use super::menu;
+@@ -205,24 +205,27 @@ pub(super) fn name(text: &'static str) -> &'static str {
+ 
+ /// The `controls.ini` the layer reads: the first of its places that is
+ /// there (as `crate::modules::gameinput` looks), else one beside larp.exe.
+-fn controls_path() -> PathBuf {
+-    let mut places = Vec::new();
+-    if let Ok(p) = std::env::var("LARP_CONTROLS_INI")
+-        && !p.trim().is_empty()
+-    {
+-        places.push(PathBuf::from(p.trim()));
+-    }
+-    let exe = std::env::current_exe().ok();
+-    if let Some(root) = exe.as_deref().and_then(|e| e.parent()).and_then(|p| p.parent()) {
+-        places.push(root.join("controls.ini"));
+-        places.push(root.join("data").join("7952987A").join("controls.ini"));
+-    }
+-    let beside = exe.as_deref().and_then(|e| e.parent()).map(|b| b.join("controls.ini"));
+-    places.extend(beside.clone());
+-    if let Ok(cwd) = std::env::current_dir() {
+-        places.push(cwd.join("controls.ini"));
+-    }
+-    places.into_iter().find(|p| p.is_file()).or(beside).unwrap_or_else(|| PathBuf::from("controls.ini"))
++fn controls_path() -> &'static PathBuf {
++    static PATH: OnceLock<PathBuf> = OnceLock::new();
++    PATH.get_or_init(|| {
++        let mut places = Vec::new();
++        if let Ok(p) = std::env::var("LARP_CONTROLS_INI")
++            && !p.trim().is_empty()
++        {
++            places.push(PathBuf::from(p.trim()));
++        }
++        let exe = std::env::current_exe().ok();
++        if let Some(root) = exe.as_deref().and_then(|e| e.parent()).and_then(|p| p.parent()) {
++            places.push(root.join("controls.ini"));
++            places.push(root.join("data").join("7952987A").join("controls.ini"));
++        }
++        let beside = exe.as_deref().and_then(|e| e.parent()).map(|b| b.join("controls.ini"));
++        places.extend(beside.clone());
++        if let Ok(cwd) = std::env::current_dir() {
++            places.push(cwd.join("controls.ini"));
++        }
++        places.into_iter().find(|p| p.is_file()).or(beside).unwrap_or_else(|| PathBuf::from("controls.ini"))
++    })
+ }
+ 
+ fn controls_value(key: &str) -> Option<String> {
+diff --git a/crates/larp-hle/src/settings/look.rs b/crates/larp-hle/src/settings/look.rs
+index 4fba2249..dce25602 100644
+--- a/crates/larp-hle/src/settings/look.rs
++++ b/crates/larp-hle/src/settings/look.rs
+@@ -14,7 +14,7 @@
+ 
+ use std::collections::HashMap;
+ use std::ffi::c_void;
+-use std::sync::Arc;
++use std::sync::{Arc, OnceLock};
+ 
+ use larp_game::settings::{Page, When};
+ 
+@@ -966,9 +966,13 @@ pub(super) fn show(s: &State) -> bool {
+     if s.opts.is_empty() {
+         return false;
+     }
++    static GDI_OK: OnceLock<bool> = OnceLock::new();
++    if matches!(GDI_OK.get(), Some(false)) {
++        return false;
++    }
+     let v = view(s);
+-    // A first painting here, small, tells whether GDI paints at all.
+-    if paint(&v, 320, 180).is_none() {
++    // Probe GDI capability once rather than rasterizing 320x180 on every key press.
++    if !*GDI_OK.get_or_init(|| paint(&v, 320, 180).is_some()) {
+         return false;
+     }
+     larp_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));
+diff --git a/crates/larp-hle/src/settings/menu.rs b/crates/larp-hle/src/settings/menu.rs
+index 14b7db33..f03454b8 100644
+--- a/crates/larp-hle/src/settings/menu.rs
++++ b/crates/larp-hle/src/settings/menu.rs
+@@ -5,6 +5,7 @@
+ //! until everything is let go after it closes, the title is given no pad
+ //! or keyboard input. Drawn by `larp_gpu::overlay`.
+ 
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::time::{Duration, Instant};
+ 
+ use larp_game::settings::{Page, Target, When};
+@@ -31,8 +32,16 @@ pub const RESET: u32 = 0x400;
+ /// Every option of the tab back to its default, asked first (Y on a pad, F).
+ pub const RESET_ALL: u32 = 0x800;
+ 
++static LAST_FROM_PAD: AtomicBool = AtomicBool::new(false);
++static SWALLOW: AtomicBool = AtomicBool::new(false);
++static TRIGGER_HELD: AtomicBool = AtomicBool::new(false);
++
+ /// Whether the last press came from a pad (the new look shows its buttons).
+ pub fn from_pad(pad: bool) {
++    LAST_FROM_PAD.store(pad, Ordering::Relaxed);
++    if !super::menu_open() {
++        return;
++    }
+     if let Some(s) = state().as_mut() {
+         s.menu.look.pad = pad;
+     }
+@@ -361,6 +370,15 @@ fn post_close_step(
+ /// stick/trigger drift), and `raw_vks` (currently held keyboard virtual keys).
+ /// Returns true if the title is to get no input from this poll.
+ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
++    // FurrVI: with the menu shut, nothing to swallow and no menu key down, the
++    // poll needs nothing of the menu's state: skip its lock.
++    if !super::menu_open()
++        && !SWALLOW.load(Ordering::Acquire)
++        && (held & (TOGGLE | FIRST_PERSON)) == 0
++        && !TRIGGER_HELD.load(Ordering::Acquire)
++    {
++        return false;
++    }
+     let mut guard = state();
+     let Some(s) = guard.as_mut() else {
+         return false;
+@@ -404,6 +422,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+                 s.menu.rebind = Some(rb);
+             }
+             s.menu.held = held;
++            TRIGGER_HELD.store((held & (TOGGLE | FIRST_PERSON)) != 0, Ordering::Release);
+             return true;
+         }
+         // Prefer a side/middle mouse button click or non-modifier keyboard key
+@@ -423,6 +442,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+             mouse::set_capturing_rebind(false);
+             s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
+             s.menu.held = held;
++            TRIGGER_HELD.store((held & (TOGGLE | FIRST_PERSON)) != 0, Ordering::Release);
+             let meta = mouse::CONTROLS[rb.control_idx];
+             if vk == 0x1B {
+                 s.menu.note = Some("Rebind cancelled.".to_owned());
+@@ -475,12 +495,14 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+             s.menu.held = held;
+         } else {
+             s.menu.held = held;
++            TRIGGER_HELD.store((held & (TOGGLE | FIRST_PERSON)) != 0, Ordering::Release);
+             return true;
+         }
+     }
+ 
+     let pressed = held & !s.menu.held;
+     s.menu.held = held;
++    TRIGGER_HELD.store((held & (TOGGLE | FIRST_PERSON)) != 0, Ordering::Release);
+     if pressed & FIRST_PERSON != 0
+         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
+     {
+@@ -495,8 +517,10 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+             close(s);
+         } else {
+             s.menu.open = true;
++            s.menu.look.pad = LAST_FROM_PAD.load(Ordering::Relaxed);
+             super::set_menu_open(true);
+             s.menu.swallow = None;
++            SWALLOW.store(false, Ordering::Release);
+             show(s);
+         }
+         return true;
+@@ -512,6 +536,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+                 SWALLOW_MAX.as_millis()
+             );
+         }
++        SWALLOW.store(s.menu.swallow.is_some(), Ordering::Release);
+         return block;
+     }
+     let mut act = pressed;
+@@ -553,6 +578,7 @@ pub(super) fn close(s: &mut State) {
+         &s.menu.last_vks,
+         Instant::now(),
+     ));
++    SWALLOW.store(true, Ordering::Release);
+     overlay::hide();
+ }
+ 
+@@ -913,6 +939,16 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+         was,
+         opt.text(to)
+     );
++    if def.target == Target::Upscaler
++        && s.live
++        && let Some(taa) = s.opts.iter_mut().find(|opt| opt.def.key == "taa")
++        && taa.wanted.is_none()
++        && taa.running.is_none()
++        && taa.env.is_none()
++    {
++        taa.queued = Some(None);
++        QUEUED.store(true, std::sync::atomic::Ordering::Release);
++    }
+ }
+ 
+ /// Words / characters of `text` in lines of at most `width` display columns.
+diff --git a/crates/larp-loader/src/console_insn.rs b/crates/larp-loader/src/console_insn.rs
+index 76c35cec..2971401b 100644
+--- a/crates/larp-loader/src/console_insn.rs
++++ b/crates/larp-loader/src/console_insn.rs
+@@ -53,6 +53,9 @@ const ZERO_BUDGET: u64 = 1 << 30;
+ /// The answers a remembered region gives before it is forgotten, so that a
+ /// region freed or protected meanwhile does not stay writable for long.
+ const REGION_USES: u32 = 4096;
++/// The writable regions each thread remembers, avoiding `VirtualQuery`
++/// cache thrashing.
++const REGION_SLOTS: usize = 16;
+ /// The lengths a `clwb` with a memory operand can have.
+ const CLWB_LEN: std::ops::RangeInclusive<u64> = 4..=15;
+ /// The bytes left in the faulting instruction's page from which the caller
+@@ -398,14 +401,14 @@ fn zero_loop_run(rax: u64, limit: u64, max: u64) -> Run {
+ #[derive(Debug, Clone, Copy)]
+ struct Regions {
+     /// Start, end, answers left (0: the slot is empty).
+-    slots: [(u64, u64, u32); 4],
++    slots: [(u64, u64, u32); REGION_SLOTS],
+     /// The slot the next region takes.
+     next: usize,
+ }
+ 
+ impl Regions {
+     const EMPTY: Regions = Regions {
+-        slots: [(0, 0, 0); 4],
++        slots: [(0, 0, 0); REGION_SLOTS],
+         next: 0,
+     };
+ 
+diff --git a/crates/larp-loader/src/tls_watch.rs b/crates/larp-loader/src/tls_watch.rs
+index 6b2045cd..1b92744c 100644
+--- a/crates/larp-loader/src/tls_watch.rs
++++ b/crates/larp-loader/src/tls_watch.rs
+@@ -87,6 +87,12 @@ const COUNT_MAX: usize = 0xf_ffff;
+ /// The dynamic TLS slot holding each thread's state; set when the handler
+ /// is installed.
+ static SLOT: OnceLock<u32> = OnceLock::new();
++/// Whether the watch is opted in via `LARP_TLS_WATCH=1`.
++static ENABLED: OnceLock<bool> = OnceLock::new();
++
++fn enabled() -> bool {
++    *ENABLED.get_or_init(|| std::env::var_os("LARP_TLS_WATCH").is_some_and(|v| v == "1"))
++}
+ 
+ static THREADS_ARMED: AtomicU32 = AtomicU32::new(0);
+ static THREADS_NOT_SET: AtomicU32 = AtomicU32::new(0);
+@@ -124,8 +130,12 @@ pub fn tls_watch_counts() -> TlsWatchCounts {
+ }
+ 
+ /// Installs the exception handler, at the head of the vectored list; call
+-/// before any thread arms. Without a free TLS slot nothing is watched.
++/// before any thread arms. Without `LARP_TLS_WATCH=1` or a free TLS slot
++/// nothing is watched.
+ pub(crate) fn install() {
++    if !enabled() {
++        return;
++    }
+     // SAFETY: allocates a TLS index of the process.
+     let slot = unsafe { TlsAlloc() };
+     if slot == TLS_OUT_OF_INDEXES {
+@@ -200,9 +210,13 @@ fn debug_registers() -> Option<Aligned16> {
+     }
+ }
+ 
+-/// Watches the three words of this thread's title block, if the title has a
+-/// block on it; reports a thread whose registers do not take.
++/// Watches the three words of this thread's title block, if opted in via
++/// `LARP_TLS_WATCH=1` and the title has a block on it; reports a thread
++/// whose registers do not take.
+ pub(crate) fn arm_this_thread() {
++    if !enabled() {
++        return;
++    }
+     let Some(&slot) = SLOT.get() else { return };
+     let Some(block) = title_block() else { return };
+     let targets = WORDS.map(|word| (block + word) as u64);
+@@ -257,6 +271,9 @@ pub(crate) fn arm_this_thread() {
+ }
+ 
+ unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
++    if !ENABLED.get().copied().unwrap_or(false) {
++        return EXCEPTION_CONTINUE_SEARCH;
++    }
+     // SAFETY: the system passes valid exception pointers.
+     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+     if record.ExceptionCode != EXCEPTION_SINGLE_STEP {
+@@ -338,6 +355,9 @@ fn log_small(word: usize, value: u64, context: &CONTEXT) {
+ /// For a crash report at the title's assertion, on the asserting thread:
+ /// what the watch saw of this thread's words in `block`.
+ pub(crate) fn at_assertion(block: usize) -> String {
++    if !enabled() {
++        return "  TLS write watch: disabled (set LARP_TLS_WATCH=1 to enable)".into();
++    }
+     let Some(&slot) = SLOT.get() else {
+         return "  TLS write watch: not installed".into();
+     };
+diff --git a/crates/larp-shader/src/emit/buffer_tests.rs b/crates/larp-shader/src/emit/buffer_tests.rs
+index eceebb07..31d88773 100644
+--- a/crates/larp-shader/src/emit/buffer_tests.rs
++++ b/crates/larp-shader/src/emit/buffer_tests.rs
+@@ -588,6 +588,7 @@ mod gpu {
+                     ud[u.index as usize] = match (u.root, u.slot) {
+                         (RootType::Constants, 0) => case[u.dword as usize],
+                         (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
++                        (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                         other => return Err(format!("unexpected user data {other:?}")),
+                     };
+                 }
+@@ -1646,6 +1647,7 @@ mod gpu {
+             for u in &shader.user_data {
+                 ud[u.index as usize] = match (u.root, u.slot) {
+                     (RootType::Constants, 0) | (RootType::Table, 1) => 0,
++                    (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                     other => return Err(format!("unexpected user data {other:?}")),
+                 };
+             }
+diff --git a/crates/larp-shader/src/emit/by_hash.rs b/crates/larp-shader/src/emit/by_hash.rs
+index e63b9129..b53c1fbd 100644
+--- a/crates/larp-shader/src/emit/by_hash.rs
++++ b/crates/larp-shader/src/emit/by_hash.rs
+@@ -363,11 +363,21 @@ fn lowering_of(h: u64) -> Lowering {
+         ordered_views: ORDERED_VIEWS.contains(&h),
+         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+         // The shadow and raster classifiers access packed tile flags through R32_UINT.
+-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
++        // Off by default (LARP_CLASSIFIER_UINT=1 turns it back on): with it on the
++        // tiled shadows broke on the RTX 5060 (the scene lost most of its shadows).
++        uint_buffer: (classifier_uint()
++            && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
+             .then_some((4, 480)),
+     }
+ }
+ 
++/// Whether the classifiers' packed tile flags are typed R32_UINT
++/// (`LARP_CLASSIFIER_UINT`): off unless asked, see [`lowering_of`].
++fn classifier_uint() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("LARP_CLASSIFIER_UINT").is_some())
++}
++
+ thread_local! {
+     /// The lowering details of the program being emitted on this thread ([`enter_lowering`]).
+     static LOWERING: std::cell::Cell<Lowering> =
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 1f1323b8..1c6cfa84 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -734,6 +734,10 @@ struct Lower<'a> {
+     /// The queries of the sites with a candidate body, by site ordinal
+     /// ([`rayquery::OpenQuery`]).
+     ray_queries: HashMap<u32, rayquery::OpenQuery>,
++    /// The [`super::shader::USER_ZERO`] dword once loaded, and whether it is
++    /// being loaded ([`Self::user_at`]).
++    user_zero: Option<V>,
++    user_zero_loading: bool,
+ }
+ 
+ /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
+@@ -2268,8 +2272,9 @@ fn lane_constant_masks(st: &Structured) -> bool {
+ static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+ static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+ 
+-/// Tells the translator that the host GPU is NVIDIA (enables bit-exact NVIDIA
+-/// float forms ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4 / foxhound).
++/// Tells the translator that the host GPU is NVIDIA: enables the opt-in NVIDIA float
++/// forms (`LARP_HOST_FLOAT`), and graphics stages add the host's zero to their
++/// user-data rows (`super::shader::USER_ZERO` says why).
+ pub fn set_host_nvidia(on: bool) {
+     HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
+ }
+@@ -2319,6 +2324,34 @@ thread_local! {
+     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+ }
+ 
++#[cfg(test)]
++thread_local! {
++    /// For tests on this thread: whether user-data rows add the host's zero
++    /// ([`user_zero_wanted`]), whatever the host and the stage.
++    pub(super) static TEST_USER_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
++}
++
++/// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
++pub fn host_nvidia() -> bool {
++    HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++/// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
++/// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs and other
++/// GPUs read their rows as before.
++fn user_zero_wanted(stage: HwStage) -> bool {
++    #[cfg(test)]
++    if let Some(wanted) = TEST_USER_ZERO.get() {
++        return wanted;
++    }
++    user_zero_for(host_nvidia(), stage)
++}
++
++/// [`user_zero_wanted`] on a host that is NVIDIA's (`nvidia`) or not.
++fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
++    nvidia && stage != HwStage::Cs
++}
++
+ /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
+ /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
+ pub fn set_host_max_wave(lanes: u32) {
+@@ -3139,6 +3172,8 @@ impl<'a> Lower<'a> {
+             round16: &fixed.round16,
+             mode16: Some(0),
+             ray_queries: HashMap::new(),
++            user_zero: None,
++            user_zero_loading: false,
+         }
+     }
+ 
+@@ -4310,6 +4345,22 @@ impl<'a> Lower<'a> {
+         };
+         let entry = self.s.entry;
+         let row = self.s.m.i32(index / 4);
++        // The row plus a dword the host sets to 0 (`USER_ZERO`, which says why).
++        let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
++            row
++        } else {
++            let zero = match self.user_zero {
++                Some(z) => z,
++                None => {
++                    self.user_zero_loading = true;
++                    let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
++                    self.user_zero_loading = false;
++                    self.user_zero = Some(z);
++                    z
++                }
++            };
++            self.s.m.bin(entry, Bin::Add, row, zero)
++        };
+         let r = self.s.op(
+             entry,
+             "cbufferLoadLegacy.i32",
+@@ -15503,6 +15554,10 @@ mod int_image_load_tests {
+     }
+ 
+     fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
++        lower_image_load_cs_with(load, body).dxil
++    }
++
++    fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
+         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
+         // s4: UAV output table -> s[8:11]
+         // s6: SRV image table  -> s[16:23]
+@@ -15580,7 +15635,7 @@ mod int_image_load_tests {
+         let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+             .expect("resource::track");
+         let stage_io = io::raise(&p, &native).expect("io::raise");
+-        let lowered = super::lower(&super::Parts {
++        super::lower(&super::Parts {
+             native: &native,
+             p: &p,
+             st: &st,
+@@ -15591,8 +15646,46 @@ mod int_image_load_tests {
+             prims: Vec::new(),
+             mesh_stride: 0,
+         })
+-        .expect("lower");
+-        lowered.dxil
++        .expect("lower")
++    }
++
++    /// The program's user data and DXIL, lowered with user-data rows adding the host's zero
++    /// (`wanted`) or not.
++    fn lower_with_user_zero(wanted: bool) -> (Vec<super::UserData>, Vec<u8>) {
++        super::TEST_USER_ZERO.set(Some(wanted));
++        let lowered = lower_image_load_cs_with(image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)]);
++        super::TEST_USER_ZERO.set(None);
++        (lowered.user_data, lowered.dxil)
++    }
++
++    #[test]
++    fn user_data_rows_add_the_host_zero() {
++        // When wanted, every user-data read adds the host's zero dword to its row (`USER_ZERO`,
++        // #433): the program reads several user-data dwords and asks for the zero once.
++        let zero = RootType::Other(crate::emit::USER_ZERO);
++        let (user_data, _) = lower_with_user_zero(true);
++        assert_eq!(user_data.iter().filter(|u| u.root == zero).count(), 1, "{user_data:?}");
++        assert!(user_data.iter().any(|u| u.root != zero), "{user_data:?}");
++        // Otherwise the translation is the one without it: no zero dword, the same DXIL as
++        // with the host's own choice for a compute program (never wanted).
++        let (user_data, dxil) = lower_with_user_zero(false);
++        assert!(user_data.iter().all(|u| u.root != zero), "{user_data:?}");
++        assert_eq!(dxil, emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)]));
++    }
++
++    #[test]
++    fn user_zero_is_for_nvidia_graphics_stages_only() {
++        for (nvidia, stage, wanted) in [
++            (true, HwStage::Ps, true),
++            (true, HwStage::Ms, true),
++            (true, HwStage::Vs, true),
++            (true, HwStage::Cs, false),
++            (false, HwStage::Ps, false),
++            (false, HwStage::Ms, false),
++            (false, HwStage::Cs, false),
++        ] {
++            assert_eq!(super::user_zero_for(nvidia, stage), wanted, "nvidia {nvidia}, {stage:?}");
++        }
+     }
+ 
+     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
+diff --git a/crates/larp-shader/src/emit/lower/perm.rs b/crates/larp-shader/src/emit/lower/perm.rs
+index 7eeac455..23541974 100644
+--- a/crates/larp-shader/src/emit/lower/perm.rs
++++ b/crates/larp-shader/src/emit/lower/perm.rs
+@@ -608,6 +608,7 @@ mod tests {
+                         ud[u.index as usize] = match (u.root, u.slot) {
+                             (RootType::Constants, 0) => case[u.dword as usize],
+                             (RootType::Table, _) => 0,
++                            (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                             other => return Err(format!("unexpected user data {other:?}")),
+                         };
+                     }
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index da9dcd2e..06b8d38c 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -123,11 +123,11 @@ use crate::native::{HwStage, NativeProgram, RootType};
+ use crate::{ShaderError, io, ir, resource, structure};
+ 
+ pub use sampler::StaticSampler;
+-pub use lower::{host_float_bits, host_uses_wave32, set_host_max_wave, set_host_nvidia};
++pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
+ pub use rect::rect_list_gs;
+ pub use shader::{
+     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
++    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
+     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+ };
+ pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index a3375b01..fc5b2dd2 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -211,6 +211,15 @@ pub const USER_GROUP_BASE: u32 = 0x104;
+ /// without one gets in its variant (`super::quad_mask_ps`).
+ /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
+ pub const USER_QUAD_MASK: u32 = 0x109;
++/// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
++/// every other user-data read of a graphics stage adds it to its row
++/// (`lower.rs` `user_at`, `user_zero_wanted`), so the
++/// row is one the driver cannot know when it compiles the program: NVIDIA
++/// drivers (seen on generations 20 to 50, drivers 566 to 621) return stale
++/// values for some reads of root constants at a row the code names, in pixel
++/// programs of mesh-shader pipelines (objects drawn black or flashing). The
++/// same rows read at an unknown row are always right.
++pub const USER_ZERO: u32 = 0x10a;
+ 
+ /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
+ pub(crate) mod flags {
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 49e4b201..5ca3f10e 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -91,6 +91,7 @@ pub fn sources() -> &'static [&'static str] {
+ /// The switches the translation of a shader reads (`LARP_...`): part of
+ /// what a kept translation was made with.
+ pub const SWITCHES: &[&str] = &[
++    "LARP_CLASSIFIER_UINT",
+     "LARP_LOOP_REPORT",
+     "LARP_MESH_EDGE_FLAGS",
+     "LARP_SHADER_LOOP_LIMIT",
+diff --git a/crates/larp-shader/tests/page_boundaries/dispatch.rs b/crates/larp-shader/tests/page_boundaries/dispatch.rs
+index a69f5ead..04ffdde4 100644
+--- a/crates/larp-shader/tests/page_boundaries/dispatch.rs
++++ b/crates/larp-shader/tests/page_boundaries/dispatch.rs
+@@ -288,6 +288,7 @@ impl<'a> Stand<'a> {
+             values[data.index as usize] = match data.root {
+                 RootType::Constants if data.slot == 0 => args[data.dword as usize],
+                 RootType::Other(USER_MEMORY_BASE) => 0,
++                RootType::Other(larp_shader::emit::USER_ZERO) => 0,
+                 _ => panic!("unexpected user data {data:?}"),
+             };
+         }

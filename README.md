@@ -18,8 +18,8 @@ No game files are included: larp runs your own copy of the game.
 
 ## FurrVI's changes to larp
 
-From v1.1.1 ASTRA is built on upstream larp's **main after v1.1.6** (its F10 Controls editor, F7 first person, the
-NVIDIA 616 shader fix #452, mouse binds, and every fix and speed-up up to it, #142, #185 and #306 included).
+From v1.2.0 ASTRA is built on upstream larp's **main of 2026-12-07** (6b3e6c0: its F10 Controls editor, F7 first
+person, the Streamline frame generation fix #590, and every fix and speed-up up to it, #142, #185 and #306 included).
 `furrvi-astra.patch` (against that upstream commit) adds:
 
 - `LARP_RT=0` turns host ray tracing off (the launcher's ASTRA Options → Ray tracing). RT is on by default.
@@ -47,12 +47,18 @@ NVIDIA 616 shader fix #452, mouse binds, and every fix and speed-up up to it, #1
 - Open upstream PRs (v1.1.3): #464 (targeted ray-tracing barriers, no GPU wait in the 5 s sweep), #553 (a tint
   lookup no longer spins forever on a missing key) and #595 (empty texture heaps stay mapped while the card has room,
   as a late read of a freed texture removed the GPU device).
+- v1.2.0: upstream main of 2026-12-07 plus four open upstream PRs: #1860 (the shadow classifiers' UINT tile views
+  opt-in, as they made sun shadows blocky on NVIDIA), #2811 (no black or flickering cars, trees and terrain on
+  NVIDIA: user data is read at a row the driver cannot know), #2335 (ray-tracing counters in video memory) and #2814
+  (opt-in faster ray-tracing structure builds). #526's async-queue timer gave way to upstream's own race and
+  terminate fixes in that code.
 
 ## Settings the launcher sets
 
 `LARP_RESOLUTION` (1920x1080), `LARP_UPSCALER=dlss`, `LARP_UPSCALER_SCALE` (0.667, DLSS Quality),
 `LARP_FRAME_RATE` (60), `LARP_FRAME_GENERATION` (2x), `LARP_FRAME_GENERATOR=dlss`, `LARP_REFLEX=on`,
-`LARP_CONTROLS=mnk`, `LARP_RT` (1), plus the cache, data and game folders. larp writes its output to a log in
+`LARP_CONTROLS=mnk`, `LARP_RT` (1), with RT on `LARP_RT_FAST_BUILD_TLAS=1` and `LARP_RT_FAST_BUILD_DYNAMIC_BLAS=1`
+(launcher 1.0.57+), plus the cache, data and game folders. larp writes its output to a log in
 ASTRA's folder.
 
 ## Licence
